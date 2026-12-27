@@ -52,7 +52,7 @@ def package(work, verify):
     shutil.copyfile(BASE / "LICENSE", resources / "LICENSE")
     for name in ("NOTICE", "NOTICE-Silvex", "CHANGES.md"):
         shutil.copyfile(BASE / "notices" / name, resources / name)
-    shutil.copyfile(BASE / "launcher/profile.json", resources / "profile.json")
+    shutil.copyfile(BASE / "app/profile.json", resources / "profile.json")
     local = json.loads((BASE / "build/winmac-inputs.json").read_bytes())
     hashes = {name: local["target/metal/" + name] for name in HELPERS}
     hashes["profile.json"] = rebuild.digest(resources / "profile.json")
