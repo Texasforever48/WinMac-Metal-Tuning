@@ -1,7 +1,6 @@
 * text=auto eol=lf
-*.zip binary
-*.patch -text -whitespace
+*.png binary
+*.patch -text -whitespace linguist-generated=true
 bridge-src/** -text -whitespace
 NOTICE* -text -whitespace
 LICENSE -text -whitespace
-release/WinMac-V20-macOS-arm64.zip export-ignore
