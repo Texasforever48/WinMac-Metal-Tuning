@@ -1,55 +1,37 @@
-# 从兼容层到 V20
+# V20 rendering on Apple Silicon
 
-[返回安装说明](../README.md) · [实测与限制](RESULTS.md) · [源码差异](../patches/render.patch)
+[Setup](../README.md) · [Test results](RESULTS.md) · [简体中文](zh-CN/RENDERING.md)
 
-这几轮工作集中在 Apple Silicon 上的渲染路径。游戏仍从使用者选择的目录读取资源。V20 通过启动时的参数改变画质和帧率设置，并把新的 Objective-C 渲染桥和 Metal Shading Language 内核放进独立工作目录。
+V20 targets 24 FPS at native 1920 × 1080 on the M5 Pro. That leaves about 41.67 ms per frame. With thousands of draws in a busy scene, the CPU can end up copying the same shader parameters into unified memory many times. V20 reuses those copies and combines GPU work where the bridge can verify that the results are independent.
 
-```text
-本机游戏目录  ── 由用户提供，安装时不写入
-        │
-        ▼
-Silvex 所带的 WinMac 1.3-6  ◀──  Series X 运行时预设
-        │
-        ▼
-V20 图形转换与 Metal 4 指令提交  ◀──  CPU 检查、分批和参数复用
-        │
-        ├──  几何解码、硬件光追、阴影、水面与反射同步
-        └──  MetalFX 时域抗锯齿、日夜调色、细节和高光
-        │
-        ▼
-Apple Silicon  ──  1920×1080 输入与输出，目标 24 FPS
-```
+## Five changes since V19
 
-## 前期改进如何进入当前版本
+1. **Reuse shader parameters within a command buffer.** A [64-entry table](../bridge-src/tools/metal/bridge/native-uniforms.h) stores offsets and lengths for read-only vertex and fragment parameters of 16–256 bytes. The CPU compares every byte before reusing a block. Resource bindings still update separately. Fewer than eight hits in 32 lookups cause the bridge to skip the next 512 lookups. Each command buffer starts with an empty table.
+2. **Read depth and stencil in one dispatch.** When two consecutive operations read the full depth and stencil planes of the same texture, the [bridge](../bridge-src/tools/metal/bridge/native-depth.h) checks the formats, dimensions, views and destination allocations. It keeps both outer barriers. If the two outputs could overlap, the operations run separately.
+3. **Shrink indirect compute descriptors.** The CPU checks every job in a batch for alignment, bounds and a single record per job. The [Metal 4 submission code](../bridge-src/tools/metal/bridge/mtl4-cmd-submit.h) can then use 16 bytes per descriptor in more batches, down from 48. The GPU runs the same jobs with the same threadgroups and atomic budget checks.
+4. **Share a compressed index block header.** Each thread in the [ray tracing index kernel](../bridge-src/tools/macos/metal-bridge.sh) decodes two adjacent triangles. When they belong to the same block, the thread reads the header once. It loads 16-bit indices and retains the checks for out-of-range indices and invalid geometry.
+5. **Skip redundant pixel tests.** The [final pass](../bridge-src/tools/metal/bridge/native-aa.h) checks distance from the image border and local contrast before sampling more neighbors. This avoids work on flat areas and at the edges of the frame while preserving V19's treatment of shadows and highlights on car bodywork.
 
-| 工作范围 | 保留下来的做法 |
+The [complete patch against WinMac 1.3-6](../patches/render.patch) includes earlier work as well. It changes seven existing files and adds fifteen headers. The [source tree](../bridge-src/) contains the code for both bridge libraries.
+
+## From game commands to the display
+
+The native Mac launcher passes the [Series X preset](../app/profile.json) to the WinMac build supplied with Silvex. The Objective-C bridge translates graphics commands into Metal operations. Its Metal Shading Language kernels handle geometry, compute jobs and image processing. The native precompiler loads the arm64 `.dylib`, and Wine loads the x86_64 `.so`.
+
+| Stage | How the renderer handles it |
 | --- | --- |
-| WinMac 渲染桥 | 修改图形命令的转换、执行和提交路径。分别构建 ARM64 的 `.dylib` 和 x86_64 的 `.so`，供本机预编译和 Wine 使用 |
-| Metal 4 | 减少编码器切换，批量执行计算，调整资源绑定与同步。只有通过边界、步长和别名检查的任务才走合并路径 |
-| 硬件光追 | CPU 检查索引和几何范围，GPU 解码、展开三角形并准备加速结构输入。保留原有光线查询 |
-| 原生抗锯齿 | MetalFX 的输入和输出同为 1920×1080。运动边缘和高光处降低历史画面的影响，关闭帧生成 |
-| 后处理 | 自定义着色器处理日夜色彩、天空、明暗细节、车身高光、细线稳定性与锐化，保留 8× 材质各向异性过滤 |
-| 水面与反射 | 调整水面、雾和反射参数，在反射合成前确保相关水面数据已写入。保留曝光同步 |
-| CPU 调度 | 把可提前判定的工作交给 CPU，包括参数范围、批次分类、地址和工作区复用。动态数据仍由 GPU 读取 |
-| 帧率和显示 | 同时设置 `WINMAC_FRAME_RATE` 与 `WINMAC_FRAME_HZ`，配合显示同步和帧间隔保护。24 FPS 对应每帧约 41.67 毫秒 |
-| 启动方式 | 从独立测试目录和早期桌面启动器发展为可选择本机游戏路径的原生 Mac App。专属进度和缓存与日常 Silvex 分开 |
+| CPU scheduling and Metal 4 | The CPU checks command ranges, groups compatible draws and dispatches, and reuses buffer addresses and scratch space. The GPU reads dynamic arguments at execution time. Matching jobs can share a command encoder. |
+| Hardware ray tracing | The GPU decodes indices and expands vertex positions for Metal acceleration structures. The preset keeps the game's ray queries enabled and allows the bridge to refit the top-level structure when instances change little. |
+| Water and reflections | The preset adjusts water, fog and reflection settings. Barriers ensure that water tile lists and transmission data are ready before the reflection pass reads them. The exposure barrier stays in place. |
+| MetalFX and post-processing | Both input and output are 1920 × 1080. Temporal anti-aliasing gives less weight to previous frames near moving edges and glints. Custom shaders adjust day and night color, sky detail, sharpness and thin lines. The preset requests 8× anisotropic filtering and disables frame generation. |
+| Frame pacing | Setting both `WINMAC_FRAME_RATE` and `WINMAC_FRAME_HZ` to 24 keeps the game clock and presentation limiter in step across scene changes. The bridge synchronizes presentation with the display, measures frame intervals and [checks for missing presentation timestamps](../bridge-src/tools/metal/bridge/display-guard.h). |
 
-V13 加入普通索引范围的 CPU 预计算，按管线选择工作组宽度，并调整夜间高光与细线。V15 在 CPU 端合并部分光追索引解码。V17 从 V15 延续，未采用 V16 的实验性压缩索引合批。V18 改进深度直写、光追位置分块和混排提交。V19 加入短批绘制、车身亮边处理和透明小字计数器。版本号表示开发顺序，实验分支并未全部合入。
+V13 moved index range calculations to the CPU and selected threadgroup widths per pipeline. V15 batched index decoding for ray tracing. V17 branched from V15, leaving out V16's experimental batching of compressed indices. V18 added direct depth writes and tiled vertex processing. V19 improved short batches of indirect draws and added the compact, transparent performance overlay.
 
-## V20 在 V19 上新增的五项改动
+## What stays on your Mac
 
-1. **复用小块只读参数。** [参数表](../bridge-src/tools/metal/bridge/native-uniforms.h)在同一命令缓冲区内保存 16 到 256 字节常量的偏移和大小。CPU 逐字节确认后才复用。命中率低时暂停查找，换缓冲区即清空。
-2. **合并深度和模板读回。** [判断逻辑](../bridge-src/tools/metal/bridge/native-depth.h)核对连续操作的格式、范围和目标纹理。存在别名风险、视图或范围不匹配时回退到独立处理。
-3. **缩小计算描述符。** [Metal 4 提交路径](../bridge-src/tools/metal/bridge/mtl4-cmd-submit.h)里的合格记录由 48 字节缩至 16 字节。保留原任务、线程组和原子预算。
-4. **复用压缩索引块头。** [桥内的几何内核](../bridge-src/tools/macos/metal-bridge.sh)在同一线程内解码相邻三角形，复用相同块头，按 16 位取索引。保留越界和异常坐标处理。
-5. **缩短画面收尾。** [原生抗锯齿着色器](../bridge-src/tools/metal/bridge/native-aa.h)提前排除边界和低对比区域里不会生效的计算，保留既有暗部和高光算法。
+The launcher reads from the game directory you select. It leaves the executable, original DLLs, maps, models, textures, audio and story files in place. The project had no access to the game's engine source. WinMac adapts the running process, and the preset changes graphics settings at launch.
 
-V20 相对安装版 WinMac 共改动 7 个已有源文件，新增 15 个头文件。可查看[逐文件校验清单](../patches/manifest.json)。
+On first launch, [the app](../app/Warmup.swift) translates shaders from your copy of the game and builds the Metal pipelines it can resolve. A cold start can otherwise miss draws while those pipelines compile. V20 keeps its saves, settings, caches and logs separate from your regular Silvex session. Both use the installed Wine environment and WinMac helpers.
 
-## 游戏原文件与运行时
-
-项目未取得或修改游戏原厂引擎源码。启动器不向游戏目录安装补丁，不替换游戏 EXE、DLL、地图、车辆、模型、纹理、音频或剧情文件。WinMac 会在运行时加载和适配游戏，生成本机派生缓存。V20 仍使用上游的 Wine 前缀和辅助程序。
-
-开发机器上的核对记录覆盖 108 个文件、约 224 GB。游戏主程序的修改时间为 12 月 25 日 16:19，目录内最新文件为 16:24，开场复测后文件数和最新时间仍一致。早期 V12 清单中的 6 个已有 WinMac 源文件摘要也与本机安装版相同。该清单验证的是兼容层文件。由于缺少最初游戏全量哈希基线，时间戳无法证明 224 GB 内容的完整历史。
-
-仓库和发布包均排除游戏、原始或转换后的游戏着色器、个人存档、缓存、日志、录像、电脑专属设置及旧版二进制。源码中的 Metal 内核来自兼容层。全新安装会从用户自己的文件生成缓存。
+The repository and release exclude the game, game shaders and their translations, saves, caches, logs and machine-specific settings.
