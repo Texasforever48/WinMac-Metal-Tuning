@@ -1,0 +1,27 @@
+name: Publish V23
+'on':
+  push:
+    tags: ['v23']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.repository == 'Texasforever48/WinMac-Metal-Tuning' && github.event.created
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the Mac archive
+        run: unzip -tq release/WinMac-V23-macOS-arm64.zip
+      - name: Publish WinMac V23
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create v23 release/WinMac-V23-macOS-arm64.zip \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
+            --title "WinMac V23 for Apple Silicon" --notes-file docs/RELEASE-v23.md
