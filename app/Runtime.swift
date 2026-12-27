@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// V20 Portable, 2026-12-27. The two bridges are loaded from the private
+// V23 Portable, 2026-12-27. The two bridges are loaded from the private
 // metal tree next to the user's matching WinMac helpers.
 import Foundation
 import CryptoKit
@@ -7,7 +7,7 @@ import CryptoKit
 let fm = FileManager.default
 let home = fm.homeDirectoryForCurrentUser
 let supportBase = home.appendingPathComponent("Library/Application Support").physical
-let defaultSupport = supportBase.appendingPathComponent("WinMac-V20")
+let defaultSupport = supportBase.appendingPathComponent("WinMac-V23")
 let defaultEngine = supportBase.appendingPathComponent("Silvex/Engines/WinMac-1.3")
 let titleExe = "game_scarlett_master.exe"
 let isChinese = Locale.preferredLanguages.first?.hasPrefix("zh") == true
@@ -50,8 +50,8 @@ func checked(_ file: URL, _ hash: String) throws -> Data {
     let data = try Data(contentsOf: file)
     let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     guard hash == actual else {
-        throw Issue("文件版本不匹配。请核对 V20 和 WinMac 1.3-6。\n\(file.path)",
-                    "File mismatch. Check V20 and WinMac 1.3-6.\n\(file.path)")
+        throw Issue("文件版本不匹配。请核对 V23 和 WinMac 1.3-6。\n\(file.path)",
+                    "File mismatch. Check V23 and WinMac 1.3-6.\n\(file.path)")
     }
     return data
 }
@@ -140,17 +140,17 @@ struct Runtime {
             throw Issue("Wine 不支持此路径。\n\(dir.path)", "Wine cannot map this path.\n\(dir.path)")
         }
         for path in [self.engine, found] where root.inside(path) || path.inside(root) {
-            throw Issue("V20 数据目录必须与游戏和引擎分开。", "Keep V20 data separate from the game and engine.")
+            throw Issue("V23 数据目录必须与游戏和引擎分开。", "Keep V23 data separate from the game and engine.")
         }
         guard let resources = Bundle.main.resourceURL else { throw CocoaError(.fileNoSuchFile) }
         hashes = try JSONDecoder().decode(Profile.self, from: Data(contentsOf: resources.child("manifest.json")))
         guard Set(hashes.keys) == Set(runtimeFiles + ["profile.json"]) else {
-            throw Issue("请重新下载完整的 V20。", "Download a fresh copy of V20.")
+            throw Issue("请重新下载完整的 V23。", "Download a fresh copy of V23.")
         }
         profile = try JSONDecoder().decode(Profile.self, from: checked(resources.child("profile.json"), hashes["profile.json"]!))
         guard profile.count == 92, profile["WINMAC_FRAME_RATE"] == "24", profile["WINMAC_FRAME_HZ"] == "24",
               profile["WINMAC_RENDER_SIZE"] == "1920x1080" else {
-            throw Issue("V20 预设不完整。", "The V20 preset is incomplete.")
+            throw Issue("V23 预设不完整。", "The V23 preset is incomplete.")
         }
         try validateTree()
         for name in runtimeFiles { _ = try checked(source(name), hashes[name]!) }
@@ -215,7 +215,7 @@ final class LaunchLock {
     init(_ root: URL) throws {
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         fd = open(root.child("launch.lock").path, O_WRONLY | O_NOFOLLOW | O_CREAT | O_NONBLOCK | O_EXLOCK | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw Issue("V20 已在运行或目录不可写。", "V20 is running or the folder is not writable.") }
+        guard fd >= 0 else { throw Issue("V23 已在运行或目录不可写。", "V23 is running or the folder is not writable.") }
     }
     deinit { close(fd) }
 }

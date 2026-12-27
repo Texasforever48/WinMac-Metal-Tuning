@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// First-run preparation for V20 Portable. Both WinMac stages exit before gameplay.
+// First-run preparation for V23 Portable. Both WinMac stages exit before gameplay.
 import AppKit
 import CryptoKit
 
@@ -33,7 +33,7 @@ final class PreparationWindow {
     private var current: Stage?
 
     init() {
-        panel.title = "WinMac V20"
+        panel.title = "WinMac V23"
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
         heading.font = .systemFont(ofSize: 17, weight: .semibold)
@@ -143,7 +143,7 @@ extension Runtime {
         defer { progress?.panel.orderOut(nil) }
         var changed = force
         for stage in Stage.allCases {
-            let stamp = session.child("Cache/v20-" + stage.rawValue + ".stamp")
+            let stamp = session.child("Cache/v23-" + stage.rawValue + ".stamp")
             try validate(stamp, folder: false)
             if !changed, (try? Data(contentsOf: stamp)) == key, evidence(stage) { continue }
             changed = true
