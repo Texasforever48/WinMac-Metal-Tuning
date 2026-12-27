@@ -16,7 +16,7 @@ The launcher assembles a private copy of the bridge from two bundled libraries a
 
 ## Local files
 
-Open `~/Library/Application Support/WinMac-V20/` in Finder.
+Open `~/Library/Application Support/WinMac-V23/` in Finder.
 
 | Path | Contents |
 | --- | --- |
@@ -27,3 +27,10 @@ Open `~/Library/Application Support/WinMac-V20/` in Finder.
 | `Logs/` | Per-run launch and preparation logs |
 
 Keep `paths.json` and raw logs private. [Launcher tests](../tests/native_smoke.py) use temporary directories. [Warm-up tests](../tests/warmup_smoke.py) use a simulated engine.
+
+## Troubleshooting
+
+- **Engine not found.** Finish setup in Silvex or select the installed `WinMac-1.3` directory. V23 requires build 1.3-6.
+- **Incomplete game folder.** Choose the folder containing `game_scarlett_master.exe`, `appdata0.rpf`, `shaders.rpf` and `MicrosoftGame.Config`.
+- **Missing scenery after launch.** Quit the game and hold **Shift** while opening V23. Wait for both preparation steps to finish.
+- **Old progress missing.** V20 and Silvex have separate saves. Open the version you used to continue that session.

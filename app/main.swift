@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// V20 Portable, 2026-12-27
+// V23 Portable, 2026-12-27
 import AppKit
 import Foundation
 
@@ -28,7 +28,7 @@ func offline(_ args: [String]) throws {
             try run.install()
             _ = try run.prepareForPlay(showWindow: false, force: false)
         }
-        print("V20 cache ready. No game launched.")
+        print("V23 cache ready. No game launched.")
         return
     }
     if mode == "--prepare" {
@@ -81,12 +81,12 @@ func chooseEngine(_ saved: Paths?) -> URL? {
                 if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "io.github.zidhuship.Silvex") {
                     NSWorkspace.shared.open(url)
                 } else {
-                    _ = dialog("WinMac V20", tr("未找到 Silvex。请先安装兼容版本并完成初始化。",
+                    _ = dialog("WinMac V23", tr("未找到 Silvex。请先安装兼容版本并完成初始化。",
                               "Silvex was not found. Install a compatible version and finish setup."), ["OK"])
                 }
                 return nil
             }
-            guard answer == 0, let selection = folder("WinMac V20", tr("选择已安装的 WinMac-1.3 引擎目录。",
+            guard answer == 0, let selection = folder("WinMac V23", tr("选择已安装的 WinMac-1.3 引擎目录。",
                    "Select the installed WinMac-1.3 engine folder."), choose, supportBase) else { return nil }
             engine = selection
         }
@@ -96,9 +96,9 @@ func chooseEngine(_ saved: Paths?) -> URL? {
 func chooseGame(_ saved: Paths?, reset: Bool) -> URL? {
     let previous = saved.flatMap { locateGame(URL(fileURLWithPath: $0.game)) }
     if let previous = previous, !reset { return previous }
-    let message = tr("选择 Game 文件夹或它的上一级目录。V20 会记住位置，并使用独立存档。\n原生 1080p   ·   24 FPS 目标   ·   MetalFX   ·   光线追踪",
-                     "Choose Game or its parent. V20 remembers the folder and uses separate saves.\nNative 1080p   ·   24 FPS target   ·   MetalFX   ·   Ray tracing")
-    while let url = folder("WinMac V20", message, tr("选择并启动", "Choose & Play"), previous?.deletingLastPathComponent()) {
+    let message = tr("选择 Game 文件夹或它的上一级目录。V23 会记住位置，并使用独立存档。\n原生 1080p   ·   24 FPS 目标   ·   MetalFX   ·   光线追踪",
+                     "Choose Game or its parent. V23 remembers the folder and uses separate saves.\nNative 1080p   ·   24 FPS target   ·   MetalFX   ·   Ray tracing")
+    while let url = folder("WinMac V23", message, tr("选择并启动", "Choose & Play"), previous?.deletingLastPathComponent()) {
         if let game = locateGame(url) { return game }
         if dialog(tr("没有找到完整的游戏目录", "Game folder incomplete"), missingGame.localizedDescription,
                   [tr("重新选择", "Try Again"), cancel]) != 0 { break }
@@ -114,7 +114,7 @@ func idle() throws {
     try process.run()
     process.waitUntilExit()
     guard process.terminationReason == .exit && process.terminationStatus == 1 else {
-        throw Issue("请先退出其他正在运行的 WinMac 游戏，再打开 V20。", "Quit any running WinMac game before opening V20.")
+        throw Issue("请先退出其他正在运行的 WinMac 游戏，再打开 V23。", "Quit any running WinMac game before opening V23.")
     }
 }
 
@@ -148,7 +148,7 @@ func launch(_ run: Runtime, refresh: Bool) throws {
     try process.run()
     let progress = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 420, height: 102),
                            styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
-    progress.title = "WinMac V20"
+    progress.title = "WinMac V23"
     progress.isReleasedWhenClosed = false
     let spinner = NSProgressIndicator(frame: NSRect(x: 22, y: 35, width: 32, height: 32))
     spinner.style = .spinning
@@ -183,7 +183,7 @@ do {
     else { try offline(arguments) }
 } catch {
     if arguments.isEmpty {
-        _ = dialog("WinMac V20", error.localizedDescription, [tr("好", "OK")])
+        _ = dialog("WinMac V23", error.localizedDescription, [tr("好", "OK")])
     } else {
         FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
     }
