@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Getting started on macOS
+    url: https://github.com/Texasforever48/WinMac-Metal-Tuning#readme
+    about: Find the app, choose a game folder and locate your saves.
+  - name: 简体中文
+    url: https://github.com/Texasforever48/WinMac-Metal-Tuning/blob/main/README.zh-CN.md
+    about: Read the setup and troubleshooting guide in Simplified Chinese.
