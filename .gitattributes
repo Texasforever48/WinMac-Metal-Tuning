@@ -1,6 +1,9 @@
 * text=auto eol=lf
 *.png binary
 *.patch -text -whitespace linguist-generated=true
-bridge-src/** -text -whitespace
+bridge-src/tools/** -text -whitespace
+bridge-src/winmac-family.h -text -whitespace
+# The OBJC block contains over 9,500 of the 9,698 lines in this build script.
+bridge-src/tools/macos/metal-bridge.sh linguist-language=Objective-C
 notices/NOTICE* -text -whitespace
 LICENSE -text -whitespace
