@@ -4,7 +4,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        Please keep game files, saves, caches and full logs off GitHub. Remove usernames and paths from any error text.
+        This report is public. Share only the relevant error message, with names and paths removed.
+        Leave out game files, saves, caches, full logs, paths.json and --check output.
   - type: input
     id: system
     attributes:
