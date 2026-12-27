@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Original vector badge for WinMac V20. AppKit coordinates start at bottom left.
+// Original vector badge for WinMac V23. AppKit coordinates start at bottom left.
 import AppKit
 
 func ink(_ rgb: Int) -> NSColor {
@@ -48,7 +48,7 @@ func draw(_ size: Int, _ to: URL) throws {
     ribbon([(594, 279), (827, 737), (777, 737)], 0xff986b, 0xffebac, 90)
     if size >= 64 {
         let font = NSFont.systemFont(ofSize: 112, weight: .black)
-        let text = NSAttributedString(string: "20", attributes: [.font:font, .foregroundColor:ink(0xf1f4ff), .kern:-5])
+        let text = NSAttributedString(string: "23", attributes: [.font:font, .foregroundColor:ink(0xf1f4ff), .kern:-5])
         text.draw(at: NSPoint(x: 510 - text.size().width / 2, y: 614))
     }
     NSGraphicsContext.restoreGraphicsState()
