@@ -1,50 +1,66 @@
-# V20 测试结果与边界
+# V20 test results
 
-[安装](../README.md) · [渲染改进](RENDERING.md) · [构建与复核](BUILD.md)
+[简体中文](zh-CN/RESULTS.md) · [Installation](../README.md) · [Rendering changes](RENDERING.md) · [Build instructions](BUILD.md)
 
-## 便携版的首次启动
+**The opening scene rendered correctly after shader and pipeline preparation.** In separate gameplay tests, V20 had fewer long frames than V19. The two runs covered different scenes, and their average frame rates were nearly identical when we compared similar workloads.
 
-早期便携启动器继承了开发机使用预热缓存时的启动设置。新目录里的 Metal 缓存为空，开场字幕出现时有大面积场景缺失。管线若在当前帧的等待预算内未就绪，WinMac 可能跳过对应的绘制或计算。
+We tested on an Apple M5 Pro with 48 GB of unified memory, macOS 27.3, Silvex 1.2.3 and WinMac 1.3-6.
 
-[发布版启动器](../app/Warmup.swift)先使用与游戏相同的预设和缓存位置，调用 WinMac 的两种离线模式。`only` 负责着色器转换和独立计算管线，`pipelines` 预建着色器包中可以解析的图形及计算管线。退出状态、日志结果和本机缓存文件都通过检查，才切回普通 V20 参数。第二次启动会复用已完成的缓存。
+## First launch with the packaged app
 
-| M5 Pro 开场核对 | 最初的空缓存启动 | 预热后的同一台 Mac |
+An early launcher skipped preparation because the development machine already had a populated cache. With an empty cache, subtitles appeared over a largely missing scene. WinMac can skip a draw or compute dispatch if its pipeline takes longer to compile than the frame allows.
+
+The [release launcher](../app/Warmup.swift) runs two preparation steps using the same graphics preset and cache locations as the game. WinMac’s `only` mode translates shaders and builds standalone compute pipelines. Its `pipelines` mode prebuilds graphics and compute pipelines from the local shader pack. The launcher checks exit codes, log summaries and cache files before starting the game. Later launches reuse the cache.
+
+The queue measurements below cover the period after native anti-aliasing (AA) started.
+
+| Opening scene | Empty cache | First run after preparation |
 | --- | ---: | ---: |
-| 启动读取的 Metal 缓存分片 | 0 | 58 |
-| 进入原生抗锯齿后首次采样的待编译管线 | 1,125 | 0 |
-| 该段采样的队列峰值 | 1,566 | 0 |
-| 队列为零的采样 | 0 / 59 | 39 / 39 |
+| Metal cache shards loaded at startup | 0 | 58 |
+| Pipelines queued at the first sample | 1,125 | 0 |
+| Peak queue depth | 1,566 | 0 |
+| Samples with an empty queue | 0 / 59 | 39 / 39 |
 
-在已经尝试过一次启动的本机，两个准备阶段的核心处理分别约为 177 秒和 164 秒，共解析 28,164 条管线中的 28,142 条。22 条未获支持或缺少对应容器，归档写入错误为 0。两类缓存合计约 3.7 GiB。其他电脑可能需要更久或更多空间。
+On a second run after preparation, the queue was empty in **114 of 115 samples** after native AA started. It peaked at 57 pipelines.
 
-解压发布 ZIP 后，使用该 App 复核了缓存，再启动到同一开场。室内人物、窗外街景和后续镜头均能显示，未再看到之前的大块黑屏。受测设备为 M5 Pro、48 GB 统一内存、macOS 27.3、Silvex 1.2.3 和 WinMac 1.3-6。这里只验证了这台 Mac 上的开场，未覆盖所有剧情、所有 Apple 芯片或全新系统。
+The two stages took about 177 and 164 seconds of processing time on a Mac that had already attempted one launch. WinMac resolved **28,142 of 28,164 pipelines**. It skipped 22 unsupported entries or entries with missing shader containers and reported zero archive write failures. The two caches occupied about 3.7 GiB. Time and space requirements may vary.
 
-## 原始 V20 与 V19 的实机记录
+We extracted the release ZIP, let the app verify the cache and replayed the opening. Characters indoors, the street outside and the following shots were visible. We checked this sequence on one Mac. Other cutscenes, other chips and a clean macOS installation remain untested.
 
-两局使用相同的原生 1080p 设置及 24 FPS 目标。统计排除启动和退出阶段，使用有效且递增的实显时间戳。下面是开发期两局的记录，与上面的便携启动器开场复测分开统计。
+## Gameplay on V19 and V20
 
-| 指标 | V19 | V20 |
+These development runs used native 1920 × 1080 output and a 24 FPS target. We excluded startup and shutdown and counted only valid, increasing display timestamps. The table covers gameplay separately from the launch tests above.
+
+| Metric | V19 | V20 |
 | --- | ---: | ---: |
-| 有效时长 | 345.60 秒 | 433.68 秒 |
-| 平均实显帧率 | 22.82 FPS | 23.61 FPS |
-| 最慢 1% 帧间隔折算的帧率 | 15.91 FPS | 17.58 FPS |
-| 帧间隔 P99 | 58.33 ms | 50.00 ms |
-| 超过 50 ms 的间隔 | 93 / 7,886 | 25 / 10,237 |
-| 最长单次间隔 | 116.67 ms | 125.00 ms |
-| 整机 GPU 满载采样 | 244 / 345 | 188 / 433 |
+| Time measured | 345.60 s | 433.68 s |
+| Average displayed frame rate | 22.82 FPS | 23.61 FPS |
+| 1% low, calculated from the slowest frame intervals | 15.91 FPS | 17.58 FPS |
+| 99th percentile frame interval | 58.33 ms | 50.00 ms |
+| Intervals over 50 ms | 93 / 7,886 (1.18%) | 25 / 10,237 (0.24%) |
+| Longest interval | 116.67 ms | 125.00 ms |
+| System-wide GPU samples at 100% utilization | 244 / 345 | 188 / 433 |
 
-V20 这局每帧间接绘制少了约 42%，光追三角形少约 21%。按四项工作量各相差不超过 10% 配对，只找到 9 对各 120 帧的片段。配对后平均实显帧率为 22.68 和 22.76 FPS，超过 50 ms 的间隔分别为 13 和 1 次。两边 GPU 采样含零值，剔除后满载比例分别为 72.73% 和 89.13%。
+The V20 run averaged 42% fewer indirect draws and 21% fewer ray-tracing triangles per frame. To compare similar workloads, we matched 120-frame segments by indirect draws, ray-tracing triangles, indirect compute dispatches and geometry position copies. Nine pairs matched within 10% on all four counts. None matched within 5%.
 
-**结论有限。** V20 在这两局里出现慢帧的次数较少。由于路线和负载不同，尚不能断言相同场景的 GPU 占用下降，也不保证稳定在 24 FPS。
-
-## 离屏对照
-
-同一台 M5 Pro 使用合成几何、纹理和参数驱动实际 Metal 桥，覆盖六组高绘制负载。每轮有两种库加载顺序，共 576 对计时。
-
-| 局部 GPU 工作 | 第一轮 | 重复测量 |
+| Nine matched pairs, 1,080 frames per version | V19 | V20 |
 | --- | ---: | ---: |
-| 配对耗时变化的中位数 | −1.826% | −1.540% |
-| 中位节省 | 51.228 µs | 41.875 µs |
-| GPU 任务 P95 | 3.562 → 3.377 ms | 3.396 → 3.499 ms |
+| Average displayed frame rate | 22.68 FPS | 22.76 FPS |
+| Intervals over 50 ms | 13 | 1 |
+| GPU samples at 100% utilization, excluding zero readings | 24 / 33 (72.73%) | 41 / 46 (89.13%) |
 
-两轮都显示部分负载的常见耗时下降，尾部耗时表现不一致。低参数复用场景中，CPU 提交约多用 0.026 ms。各项收益不能相加，也不能换算为整帧 FPS 或整机功耗。已知限制还包括部分网格着色器超过 Metal 输出上限，以及细线仍可能出现间断。为避免公开私人及游戏数据，这里只提供汇总结果。
+We sampled system-wide GPU utilization roughly once a second. Both runs included unexplained zero readings. Matching workload counts did not control for camera position or lighting. These results suggest fewer long frames, but they do not establish lower GPU utilization in the same scene or a sustained 24 FPS.
+
+## Offscreen rendering
+
+We ran synthetic geometry, textures and parameters through the Metal bridge at 1080p across six draw-heavy workloads. Each round included 576 paired timings, with both library load orders represented. Negative values indicate less GPU time in V20.
+
+| GPU timing for the measured work | First round | Repeat |
+| --- | ---: | ---: |
+| Median paired change | −1.826% | −1.540% |
+| Median time saved | 51.228 µs | 41.875 µs |
+| 95th percentile task time, V19 → V20 | 3.562 → 3.377 ms | 3.396 → 3.499 ms |
+
+Median GPU time fell in both rounds. The 95th percentile improved in one and worsened in the other. With little parameter reuse, CPU submission took about 0.026 ms longer. These timings cover only part of a frame. They cannot be added together or converted into frame rate or system power savings.
+
+Some mesh shaders still exceed Metal’s output limits, and fine lines can show gaps. We publish aggregate measurements only to keep private information and game data out of the repository.
