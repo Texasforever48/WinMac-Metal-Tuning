@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Build the two V20 Metal libraries from bridge-src with Apple Command Line Tools."""
+"""Build the two V23 Metal libraries from bridge-src with Apple Command Line Tools."""
 import argparse
 import hashlib
 import os
@@ -16,8 +16,8 @@ BRIDGE = "tools/macos/metal-bridge.sh"
 LIBS = {"x86_64": "x86_64-unix/winmac_metal.so", "arm64": "arm64-unix/winmac_metal.dylib"}
 # The ad-hoc signatures and Mach-O contents can change with a different SDK or compiler.
 REFERENCE = {
-    "x86_64": "8e1b7a8112e91e1982a722df569a915060b3a4a84f485959d0d1ac0fee3e248b",
-    "arm64": "db9b14330690db1d89a2929a20c1acdc4575bfd11e0686b45eac16155bdfbe06",
+    "x86_64": "a75b46edbe32d12bb31cd33dfd8303c6caad4d174eaae2f5b6c6e9f906f89bb5",
+    "arm64": "e4ac91f760bfcbada5643f1287f48733393a44d8cd8c8d0469d4c903fe4525f6",
 }
 FRAMEWORKS = ("IOKit", "CoreAudio", "GameController", "CoreHaptics", "Metal", "MetalFX",
               "QuartzCore", "Foundation", "AppKit")
@@ -32,7 +32,7 @@ def digest(file):
 
 def toolchain():
     if sys.platform != "darwin":
-        raise ValueError("Building V20 requires macOS and Apple Command Line Tools.")
+        raise ValueError("Building V23 requires macOS and Apple Command Line Tools.")
     sdk = subprocess.check_output(["/usr/bin/xcrun", "--no-cache", "--sdk", "macosx",
                                    "--show-sdk-version"], env=ENV, text=True).strip()
     if int(sdk.split(".")[0]) < 26:
@@ -67,9 +67,9 @@ def compile_bridges(work, verify_reference=False):
     (work / "bridge.m").write_bytes(source[start:source.index(b"\nOBJC\n", start) + 1])
     for arch, name in LIBS.items():
         sha = compile_library(work, arch, name)
-        print(f"{arch}  {sha}", flush=True)
+        print(f"Built {arch} Metal bridge.", flush=True)
         if verify_reference and sha != REFERENCE[arch]:
-            raise ValueError(f"{arch} SHA-256 differs from V20. Check your toolchain and sources.")
+            raise ValueError(f"{arch} SHA-256 differs from V23. Check your toolchain and sources.")
     return work / "metal"
 
 
@@ -77,7 +77,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path, help="New directory for the two bridge libraries.")
     parser.add_argument("--verify-reference", action="store_true",
-                        help="Require byte-for-byte agreement with the published V20 libraries.")
+                        help="Require byte-for-byte agreement with the published V23 libraries.")
     args = parser.parse_args()
     os.umask(0o077)
     output = args.output.expanduser()
@@ -90,14 +90,14 @@ def main():
     sdk, compiler = toolchain()
     print(f"{compiler}, macOS SDK {sdk}", flush=True)
     output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=output.parent, prefix=".v20-") as tmp:
+    with tempfile.TemporaryDirectory(dir=output.parent, prefix=".v23-") as tmp:
         new = compile_bridges(Path(tmp), args.verify_reference)
         new.rename(output)
-    print(f"V20 libraries ready in {output}")
+    print(f"V23 libraries ready in {output}")
 
 
 if __name__ == "__main__":
     try:
         main()
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
-        sys.exit(f"V20 rebuild failed: {error}")
+        sys.exit(f"V23 rebuild failed: {error}")
