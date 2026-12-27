@@ -2,5 +2,5 @@
 *.png binary
 *.patch -text -whitespace linguist-generated=true
 bridge-src/** -text -whitespace
-NOTICE* -text -whitespace
+notices/NOTICE* -text -whitespace
 LICENSE -text -whitespace

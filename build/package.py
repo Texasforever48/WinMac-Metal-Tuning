@@ -49,8 +49,9 @@ def package(work, verify):
     for directory in (frameworks, resources, executable):
         directory.mkdir(parents=True)
     (contents / "Info.plist").write_bytes(plistlib.dumps(PLIST))
-    for name in ("LICENSE", "NOTICE", "NOTICE-Silvex", "CHANGES.md"):
-        shutil.copyfile(BASE / name, resources / name)
+    shutil.copyfile(BASE / "LICENSE", resources / "LICENSE")
+    for name in ("NOTICE", "NOTICE-Silvex", "CHANGES.md"):
+        shutil.copyfile(BASE / "notices" / name, resources / name)
     shutil.copyfile(BASE / "launcher/profile.json", resources / "profile.json")
     local = json.loads((BASE / "build/winmac-inputs.json").read_bytes())
     hashes = {name: local["target/metal/" + name] for name in HELPERS}
