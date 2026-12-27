@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Offline smoke test for the packaged V20 app. Uses an empty temporary game fixture."""
+"""Offline smoke test for the packaged V20 app using empty temporary game files."""
 
 import argparse
 import hashlib
@@ -36,7 +36,7 @@ def expected_profile(engine, game, support):
     def wine(path):
         return "Z:" + str(path).replace("/", "\\")
 
-    values = json.loads((REPO / "launcher/profile.json").read_bytes())
+    values = json.loads((REPO / "app/profile.json").read_bytes())
     require(len(values) == 92, "Unexpected number of fixed V20 settings")
     metal, session = support / "metal", support / "session"
     values.update(
@@ -72,39 +72,53 @@ def verify_products(app, engine, metal):
 def smoke_test(app, engine, scratch):
     executable = app / "Contents/MacOS/WinMacV20"
     require(executable.is_file() and os.access(executable, os.X_OK), "Missing WinMacV20 executable")
-    game, support = scratch / "测试 游戏" / "Game", scratch / "V20 运行目录"
+    fixtures, support = scratch / "测试 游戏", scratch / "V20 运行目录"
     session = support / "session"
-    game.mkdir(parents=True)
-    for name in GAME_FILES:
-        (game / name).touch()
-    originals = {name: fingerprint(game / name) for name in GAME_FILES}
-    expected = expected_profile(engine, game, support)
     env = {"HOME": str(scratch), "TMPDIR": str(scratch) + "/", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
 
-    def invoke(mode, *, folder=game, install=engine, destination=support, reject=False):
+    def fixture(folder, missing=None):
+        folder.mkdir(parents=True)
+        for name in GAME_FILES:
+            if name != missing:
+                (folder / name).touch()
+        return folder
+
+    def snapshot():
+        entries = {}
+        for p in fixtures.rglob("*"):
+            info = p.lstat()
+            entries[p] = info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns
+        return entries
+
+    game = fixture(fixtures / "原位置/Game")
+    # An incomplete parent should still resolve to its complete Game subdirectory.
+    parent = fixture(fixtures / "新位置", "shaders.rpf")
+    moved = fixture(parent / "Game")
+    invalid = [fixture(fixtures / f"Missing {name}", name) for name in GAME_FILES]
+    originals = snapshot()
+
+    def invoke(mode, *, folder=game, resolved=game, install=engine, destination=support, reject=False):
         require(mode in ("--check", "--prepare"), "Only offline operations are supported")
         require(scratch in destination.resolve().parents, "Output must stay inside this test")
         result = subprocess.run(
             [executable, mode, "--game", folder, "--engine", install, "--support", destination],
             cwd=scratch, env=env, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=45)
+        require(snapshot() == originals, f"{mode} changed a game fixture")
         if reject:
             require(result.returncode > 0, f"{mode} failed to reject invalid input cleanly")
             return
         require(result.returncode == 0, f"{mode} failed: {result.stderr.strip()}")
         values = json.loads(result.stdout)
         require(isinstance(values, dict), f"{mode} did not return a JSON object")
+        expected = expected_profile(install, resolved, destination)
         differences = sorted(k for k in set(values) | set(expected) if values.get(k) != expected.get(k))
         require(values == expected, f"{mode} differs from the V20 profile for {differences}")
 
-    for missing in GAME_FILES:
-        incomplete = scratch / f"Missing {missing}"
-        incomplete.mkdir()
-        for name in GAME_FILES:
-            if name != missing:
-                (incomplete / name).touch()
+    for incomplete in invalid:
         invoke("--check", folder=incomplete, reject=True)
     invoke("--check", install=scratch / "Missing WinMac", reject=True)
     invoke("--check")
+    invoke("--check", folder=game.parent)
     require(not support.exists(), "A read-only check created the support directory")
 
     invoke("--prepare")
@@ -123,13 +137,18 @@ def smoke_test(app, engine, scratch):
         with file.open("xb") as handle:
             handle.write(b"# temporary V20 test marker\n")
         sentinels[file] = fingerprint(file)
-    paths_before = fingerprint(support / "paths.json")
-    invoke("--check")
-    require(fingerprint(support / "paths.json") == paths_before, "Check modified the saved paths")
-    invoke("--prepare")
+    paths = support / "paths.json"
+    paths_before = fingerprint(paths)
+    invoke("--check", folder=moved.parent, resolved=moved)
+    invoke("--prepare", folder=invalid[0], reject=True)
+    require(fingerprint(paths) == paths_before, "Preview or invalid selection modified saved paths")
+    invoke("--prepare", folder=moved.parent, resolved=moved)
+    saved["game"] = str(moved)
+    require(json.loads(paths.read_bytes()) == saved, "New selection did not save the resolved Game path")
+    invoke("--prepare", folder=moved, resolved=moved)
     require(verify_products(app, engine, support / "metal") == products, "Replaced an identical build")
     require(all(fingerprint(p) == value for p, value in sentinels.items()), "User data changed")
-    require(json.loads((support / "paths.json").read_bytes()) == saved, "Lost saved paths")
+    require(json.loads(paths.read_bytes()) == saved, "Lost saved paths")
 
     redirected, outside = scratch / "Redirected", scratch / "Untouched"
     redirected.mkdir()
@@ -137,7 +156,6 @@ def smoke_test(app, engine, scratch):
     (redirected / "session").symlink_to(outside, target_is_directory=True)
     invoke("--prepare", destination=redirected, reject=True)
     require(not any(outside.iterdir()), "Setup followed a redirected session directory")
-    require({p.name: fingerprint(p) for p in game.iterdir()} == originals, "Game fixture changed")
 
 
 def main():
@@ -150,7 +168,7 @@ def main():
     require(app.suffix == ".app" and app.is_dir(), "Expected a macOS .app directory")
     with tempfile.TemporaryDirectory(prefix="V20 测试 ") as temp:
         smoke_test(app, engine, Path(temp).resolve())
-    print("V20 passed offline checks for 101 settings, seven runtime files and isolated user data.")
+    print("V20 passed offline checks for folder selection, 101 settings, seven runtime files and isolated user data.")
 
 
 if __name__ == "__main__":
