@@ -40,3 +40,19 @@ paths.json
 .swiftpm/
 .build/
 DerivedData/
+
+# Local sessions, diagnostics and distribution archives
+candidate-*/
+diagnostic/
+*.jsonl
+*.ips
+*.dmp
+*.gputrace/
+*.trace/
+*.torrent
+*.rar
+*.7z
+*.ir
+*.stamp
+controls.ini
+settings.ini
