@@ -8,7 +8,9 @@ __pycache__/
 *.dylib
 *.so
 *.zip
-!/release/WinMac-V20-macOS-arm64.zip
+/release/
+/V20-package/
+/V20-bridges/
 *.dmg
 *.pkg
 *.log
