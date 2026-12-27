@@ -83,7 +83,89 @@ static inline void native_position_account(NativeDecodeStats *s, const uint64_t 
     }
 }
 
+enum { NativePosQuadWidth = (3 * NativePosWidth + 3) / 4 };
+_Static_assert(NativePosQuadWidth == 384, "four corners per thread");
+
+// Fit an already validated quad dispatch to its actual tile sizes. This does
+// not admit extra commands, touch GPU data or change the dispatch boundary.
+// Each 128-triangle slice starts on the same 4-corner vector boundary. Only
+// the final slice can take the original scalar tail. Quad indices and output
+// offsets stay within the exact intervals proved by native_position_plan.
+typedef struct { unsigned groups, width; } NativePositionGrid;
+
+static inline NativePositionGrid native_position_fit(NativePositionTile *tiles,
+    unsigned groups, size_t available)
+{
+    NativePositionGrid old = {groups, NativePosQuadWidth};
+    if (groups < 2 || groups > NativePosCapacity || groups*sizeof(*tiles) > available)
+        return old;
+    unsigned peak = 0, halves = 0, quarters = 0;
+    for (unsigned i = 0; i < groups; ++i) {
+        unsigned n = tiles[i].count;
+        if (!n || n > NativePosWidth) return old;
+        if (peak < n) peak = n;
+        halves += (n + 255u) >> 8;
+        quarters += (n + 127u) >> 7;
+    }
+    // The PSO requires 32-wide SIMD. Trim a short batch even when no
+    // descriptor space is left. Prefer fewer descriptors on equal scores.
+    NativePositionGrid best = {groups, ((3u*peak + 127u) >> 7) * 32u};
+    const NativePositionGrid options[] = {{halves, 192}, {quarters, 96}};
+    unsigned score = groups * best.width;
+    for (unsigned i = 0; i < 2; ++i) {
+        const NativePositionGrid g = options[i];
+        // Limit metadata growth to 2x, preserve 64 KiB of headroom and
+        // charge a heuristic eight lanes per extra group. Only split if
+        // the predicted lane reduction also clears a 1/16 margin.
+        if (g.groups <= groups || g.groups > 2*groups || g.groups > NativePosCapacity ||
+            g.groups*sizeof(*tiles) + 65536u > available) continue;
+        unsigned cost = g.groups*g.width + 8u*(g.groups-groups);
+        if (cost < score && cost*16u <= groups*old.width*15u) {
+            best = g;
+            score = cost;
+        }
+    }
+    if (best.groups == groups) return best;
+    // Expand in reverse so no unread descriptor can be overwritten.
+    unsigned out = best.groups, step = best.width == 96 ? 128u : 256u;
+    for (unsigned i = groups; i != 0; --i) {
+        const NativePositionTile src = tiles[i-1];
+        for (unsigned end = src.count; end; ) {
+            unsigned start = (end - 1u) & ~(step - 1u);
+            NativePositionTile dst = src;
+            dst.ib += (6u << (src.layout & 1u)) * start;
+            dst.dst += 36u * start;
+            dst.count = end - start;
+            tiles[--out] = dst;
+            end = start;
+        }
+    }
+    return best;
+}
+
+// Quad PSO only. A 32-lane segment covers 128 corners. Each lane processes
+// four corners or the scalar tail, so removing fully inactive segments never
+// changes the reads, stores, diagnostic counts or descriptor order.
+static inline NativePositionGrid native_position_trim(const NativePositionTile *tiles,
+    unsigned groups)
+{
+    NativePositionGrid g = {groups, NativePosQuadWidth};
+    if (!tiles || groups < 2 || groups > NativePosCapacity) return g;
+    unsigned peak = 0;
+    for (unsigned i = 0; i < groups; ++i) {
+        unsigned n = tiles[i].count;
+        if (!n || n > 4u * (NativePosQuadWidth - 32u) / 3u) return g;
+        if (n > peak) peak = n;
+    }
+    g.width = ((3u * peak + 127u) >> 7) * 32u;
+    return g;
+}
+
 #ifdef __OBJC__
+// The mode is fixed by the same dispatch_once that publishes the pipeline.
+// The submission thread consults the width only after acquiring a valid PSO.
+static unsigned native_position_width = NativePosWidth;
+static int native_position_fit_on;
 static id<MTLComputePipelineState> native_position_pipeline(id<MTLDevice> gpu)
 {
     static dispatch_once_t once;
@@ -91,6 +173,74 @@ static id<MTLComputePipelineState> native_position_pipeline(id<MTLDevice> gpu)
     dispatch_once(&once, ^{
         const char *enable = getenv("WINMAC_RT_POS_TILES");
         if (enable && strcmp(enable, "1")) return;
+        const char *quad = getenv("WINMAC_POSITION_QUADS");
+        if (!quad || !strcmp(quad, "1")) {
+            NSString *q =
+                @"#include <metal_stdlib>\n"
+                @"using namespace metal;\n"
+                @"\n"
+                @"// One descriptor, no cross-lane exchange. Each thread expands four\n"
+                @"// consecutive corners. Packed vectors require only scalar alignment.\n"
+                @"struct Tile { ulong vb, ib; uint dst, last, count, layout; };\n"
+                @"inline uint3 quad_xyz(const device uint *v, uint stride, uint i) {\n"
+                @"    return uint3(*(const device packed_uint3 *)(v + i*stride));\n"
+                @"}\n"
+                @"inline uint quad_bad(uint3 p) {\n"
+                @"    return uint(any(abs(as_type<float3>(p)) > 100000.0f));\n"
+                @"}\n"
+                @"kernel void native_position_quads(device uchar *pool [[buffer(3)]],\n"
+                @"    constant Tile *tiles [[buffer(4)]], device atomic_uint *diag [[buffer(5)]],\n"
+                @"    uint j [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {\n"
+                @"    Tile a = tiles[j];\n"
+                @"    uint k = 4u*t, end = 3u*a.count;\n"
+                @"    if (k >= end) return;\n"
+                @"    const device uint *v = (const device uint *)a.vb;\n"
+                @"    uint stride = (a.layout & 2u) ? 4u : 3u;\n"
+                @"    uint bad = 0u;\n"
+                @"    if (k + 4u <= end) {\n"
+                @"        uint4 idx;\n"
+                @"        if (a.layout & 1u) idx = uint4(((const device packed_uint4 *)a.ib)[t]);\n"
+                @"        else idx = uint4(ushort4(((const device packed_ushort4 *)a.ib)[t]));\n"
+                @"        idx = min(idx, uint4(a.last));\n"
+                @"        uint3 x = quad_xyz(v, stride, idx.x);\n"
+                @"        uint3 y = quad_xyz(v, stride, idx.y);\n"
+                @"        uint3 z = quad_xyz(v, stride, idx.z);\n"
+                @"        uint3 w = quad_xyz(v, stride, idx.w);\n"
+                @"        device packed_uint4 *d = (device packed_uint4 *)(pool + a.dst) + 3u*t;\n"
+                @"        d[0] = packed_uint4(uint4(x,y.x));\n"
+                @"        d[1] = packed_uint4(uint4(y.yz,z.xy));\n"
+                @"        d[2] = packed_uint4(uint4(z.z,w));\n"
+                @"        bad = quad_bad(x) + quad_bad(y) + quad_bad(z) + quad_bad(w);\n"
+                @"    } else {\n"
+                @"        device packed_uint3 *d = (device packed_uint3 *)(pool + a.dst);\n"
+                @"        for (uint i = k; i < end; ++i) {\n"
+                @"            uint id;\n"
+                @"            if (a.layout & 1u) id = ((const device uint *)a.ib)[i];\n"
+                @"            else id = uint(((const device ushort *)a.ib)[i]);\n"
+                @"            uint3 bits = quad_xyz(v, stride, min(id,a.last));\n"
+                @"            d[i] = packed_uint3(bits);\n"
+                @"            bad += quad_bad(bits);\n"
+                @"        }\n"
+                @"    }\n"
+                @"    if (bad) atomic_fetch_add_explicit(diag+5,bad,memory_order_relaxed);\n"
+                @"}\n";
+            MTLCompileOptions *opts = [MTLCompileOptions new];
+            opts.mathMode = MTLMathModeSafe;
+            NSError *err = nil;
+            id<MTLLibrary> lib = [gpu newLibraryWithSource:q options:opts error:&err];
+            id<MTLFunction> fn = [lib newFunctionWithName:@"native_position_quads"];
+            id<MTLComputePipelineState> ps = fn ? [gpu newComputePipelineStateWithFunction:fn error:&err] : nil;
+            if (ps && ps.threadExecutionWidth == 32 && ps.maxTotalThreadsPerThreadgroup >= NativePosQuadWidth) {
+                const char *fit = getenv("WINMAC_POSITION_FIT");
+                native_position_fit_on = !fit || !strcmp(fit, "1") ? 1 :
+                                         (!strcmp(fit, "split") ? 2 : 0);
+                native_position_width = NativePosQuadWidth;
+                state = ps;
+                return;
+            }
+            fprintf(stderr, "winmac_metal: position quads fallback: %s\n",
+                    err.localizedDescription.UTF8String ?: "unsupported threadgroup");
+        }
         NSString *source =
             @"#include <metal_stdlib>\n"
             @"using namespace metal;\n"

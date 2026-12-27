@@ -18,6 +18,10 @@ static id<MTLTexture> native_grade_table(void)
     static id<MTLTexture> table;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        // Opt in once at warm-up. The existing LUT knows peak and saturation,
+        // so a dim gray sky can receive the same adjustment as a gray surface.
+        const char *setting = getenv("WINMAC_NATIVE_SHADOW_LIFT");
+        const bool liftShadows = setting && !strcmp(setting, "1");
         __fp16 weights[GradeHeight][GradeWidth][4];
         for (int y=0; y<GradeHeight; ++y) {
             float s=(float)y/(GradeHeight-1);
@@ -25,6 +29,14 @@ static id<MTLTexture> native_grade_table(void)
             for (int x=0; x<GradeWidth; ++x) {
                 float t=(float)x/(GradeWidth-1), peak=4.f*t*t;
                 float lift=.16f*grade_fade(0,.83f,peak)+.23f*grade_fade(.032f,.15f,peak);
+                if (liftShadows) {
+                    // Raise the gain gradually through the old .10-.12 dip.
+                    // Only columns 6..14 and rows 0..17 can change. The
+                    // bilinear sampler blends into the adjacent unchanged knots.
+                    float low=.022f*(1.f-grade_fade(.026f,.060f,peak));
+                    float mid=.016f*(1.f-grade_fade(.080f,.132f,peak));
+                    lift+=(low+mid)*grade_fade(.132f,.225f,peak)*grade_fade(.22f,.55f,s);
+                }
                 weights[y][x][0]=lift*grade_fade(.64f,.9f,s);
                 weights[y][x][1]=surface*grade_fade(1.5f,4.f,peak);
                 weights[y][x][2]=.16f*grade_fade(.36f,.82f,s)*(1.f-grade_fade(.08f,.42f,peak))
@@ -134,10 +146,10 @@ static const char *NATIVE_AA_SOURCE =
     "    uint border=min(edge.x,edge.y);\n"
     // The glint branch requires at least .30 contrast and a two-pixel
     // border. Reject it and the AA classifier together on smooth regions.
-    "    if (border>0u && contrast>0.16f) {\n"
+    "    if (contrast>0.16f && border>0u) {\n"
     "        float vert=min(abs(yc-yn),abs(yc-ys)), horiz=min(abs(yc-yw),abs(yc-ye));\n"
     "        float bend=min(dx,dy), lineX=min(vert,dx), lineY=min(horiz,dy), point=min(vert,horiz);\n"
-    "        if (bend>0.50f*span || max(lineX,lineY)>0.65f*span || point>0.75f*span) {\n"
+    "        if (any(float3(bend,max(lineX,lineY),point)>float3(.50f,.65f,.75f)*span)) {\n"
         // Each AA mix multiplies its blend by weight. With finite sanitized
         // inputs, zero leaves the centre unchanged. Reject before reading
         // the four diagonals and the two optional outer samples.
@@ -219,14 +231,14 @@ static const char *NATIVE_AA_SOURCE =
     // Full sky makes detail gain zero. At contrast <= .16 AA cannot
     // change the centre either, so clamping it to its own box is redundant.
     // Keep the clamp on higher-contrast AA edges, including in full sky.
-    "    if (useDetail && contrast<.30f && contrast>(sky==1.f ? .16f : .022f)) {\n"
+    "    if (useDetail && all(float2(contrast,-contrast)<float2(.30f,sky==1.f ? -.16f : -.022f))) {\n"
     "        float2 curvature=float2(2.f*yc-yw-ye,2.f*yc-yn-ys);\n"
     "        float2 limit=.75f*float2(dx,dy);\n"
     "        float2 hp=clamp(curvature,-limit,limit);\n"
     "        float gain=saturate(a.sharpness)*smoothstep(.022f,.07f,contrast)*(1.f-smoothstep(.14f,.30f,contrast));\n"
     "        gain *= (1.f-sky)*(1.f-smoothstep(.80f,2.f,hi));\n"
     "        float delta=clamp(.34f*gain*(hp.x+hp.y),lo-yc,hi-yc);\n"
-    "        float3 low=widen(min(hc,min(min(hw,he),min(hn,hs)))), high=widen(max(hc,max(max(hw,he),max(hn,hs))));\n"
+    "        float3 low=widen(min(min(min(hw,he),hc),min(hn,hs))), high=widen(max(max(max(hw,he),hc),max(hn,hs)));\n"
     "        out=clamp(out+c*(delta/max(yc,.01f)),low,high);\n"
     "    }\n"
     "    if (a.daylight>0.0f) out=daylight_grade(out,saturate(a.daylight),sky,lut);\n"

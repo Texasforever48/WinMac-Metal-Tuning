@@ -57,6 +57,23 @@ typedef struct {
 } NativeIndexWork;
 _Static_assert(sizeof(NativeIndexWork) == 24, "MSL work stride");
 
+// One descriptor per group, with the same width for the whole dispatch.
+// The narrow kernel must also store the zero triangle after an odd count.
+// Stop as soon as even a single tile requires the final 32-lane segment.
+static inline unsigned native_index_trim(const NativeIndexWork *tiles, unsigned groups, int wide)
+{
+    if (!tiles || groups < 2 || groups > NativeTileCapacity || (wide != 0 && wide != 1))
+        return NativeTileTriangles;
+    unsigned peak = 0;
+    for (unsigned i = 0; i < groups; ++i) {
+        unsigned n = tiles[i].count;
+        if (!n || n > NativeTileTriangles - 32u) return NativeTileTriangles;
+        if (!wide) n += n & 1u;
+        if (n > peak) peak = n;
+    }
+    return (peak + 31u) & ~31u;
+}
+
 typedef struct { uint64_t base, bytes; } NativeIndexSource;
 typedef struct { unsigned jobs, groups, sources; uint64_t end; } NativeIndexPlan;
 

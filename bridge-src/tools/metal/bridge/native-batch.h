@@ -19,6 +19,7 @@ typedef struct {
     NativeLookups heap, scratch, clamp_input, clamp_count;
     uint64_t scratch_map_reuses, direct_addr_reuses;
     uint64_t dispatches, root_bound, root_hits, root_bytes;
+    uint64_t grid_calls, grid_padding, vertex_saved;
 } NativeBatch;
 
 static inline void native_batch_report(const NativeBatch *b)
@@ -32,10 +33,11 @@ static inline void native_batch_report(const NativeBatch *b)
     fprintf(stderr, "winmac_metal: CPU indirect totals scratch_gpu=%" PRIu64 "/%" PRIu64
         " clamp_input=%" PRIu64 "/%" PRIu64 " clamp_count=%" PRIu64 "/%" PRIu64
         " scratch_map_reuses=%" PRIu64 " direct_addr_reuses=%" PRIu64
-        " root_bound=%" PRIu64 " root_hits=%" PRIu64 " root_bytes=%" PRIu64 "\n",
+        " root_bound=%" PRIu64 " root_hits=%" PRIu64 " root_bytes=%" PRIu64
+        " grid_calls=%" PRIu64 " grid_padding=%" PRIu64 " vertex_saved=%" PRIu64 "\n",
         b->scratch.hits, b->scratch.queries, b->clamp_input.hits, b->clamp_input.queries,
         b->clamp_count.hits, b->clamp_count.queries, b->scratch_map_reuses, b->direct_addr_reuses,
-        b->root_bound,b->root_hits,b->root_bytes);
+        b->root_bound,b->root_hits,b->root_bytes,b->grid_calls,b->grid_padding,b->vertex_saved);
     for (int i = 0; i < 2; ++i) {
         const NativeRuns *r = i ? &b->clear : &b->fill;
         fprintf(stderr, "winmac_metal: batch %s inputs=%" PRIu64 " stops end=%" PRIu64 " barrier=%" PRIu64

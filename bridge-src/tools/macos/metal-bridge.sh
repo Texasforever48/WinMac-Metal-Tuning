@@ -5896,8 +5896,17 @@ static const char *const RT_DECODE_SOURCE =
     "    return (b >> 2) < a.limit ? uint(((const device ushort *)src)[b >> 1]) : 0u;\n"
     "#endif\n"
     "}\n"
-    "static uint3 corners(const device uint *src, constant Args &a, uint t, uint first, uint words, device atomic_uint *diag, thread uint2 &block) {\n"
-    "    if (t >= a.count || t >= words) return uint3(0u);\n"
+    "// Compressed corners are always 16-bit values. Keep all addresses,\n"
+    "// word limits, counts, record offsets and the wrapping subtraction in uint.\n"
+    "#if SX_RT_HALF_OUTPUT && SX_RT_PAIR_FINISH\n"
+    "typedef ushort3 RtIndex3;\n"
+    "typedef ushort RtIndex;\n"
+    "#else\n"
+    "typedef uint3 RtIndex3;\n"
+    "typedef uint RtIndex;\n"
+    "#endif\n"
+    "static RtIndex3 corners(const device uint *src, constant Args &a, uint t, uint first, uint words, device atomic_uint *diag, thread uint2 &block) {\n"
+    "    if (t >= a.count || t >= words) return RtIndex3(0u);\n"
     "    uint tri = word(src, a, first + 4u * t);\n"
     "    uint rec = 12u + 16u * (tri >> 21);\n"
     "#ifdef SX_RT_NO_SHARED\n"
@@ -5907,20 +5916,77 @@ static const char *const RT_DECODE_SOURCE =
     "    // match a valid record. Both source words retain independent limits.\n"
     "    if (block.x != rec) {\n"
     "        block.x = rec;\n"
+    "#if SX_RT_REC_PAIR\n"
+    "        // CPU supplies a.bias in 0..15. rec <= 32764, so r + 1 cannot wrap.\n"
+    "        // A packed pair needs only word alignment. For truncated input\n"
+    "        // the second word is zero and the first remains individually checked.\n"
+    "        uint r = (a.bias + rec) >> 2;\n"
+    "        if (r + 1u < a.limit) {\n"
+    "            uint2 pair = uint2(*(const device packed_uint2 *)(src + r));\n"
+    "            block.y = ((pair.x & 0x4000u) << 2) | (pair.y & 0xFFFFu);\n"
+    "        } else {\n"
+    "            block.y = r < a.limit ? ((src[r] & 0x4000u) << 2) : 0u;\n"
+    "        }\n"
+    "#else\n"
     "        block.y = (((word(src, a, rec) >> 14) & 1u) << 16) | (word(src, a, rec + 4u) & 0xFFFFu);\n"
+    "#endif\n"
     "    }\n"
     "    uint base = block.y;\n"
     "#endif\n"
     "    uint at = first + 4u * words;\n"
     "    uint c0 = tri & 0x7Fu, c1 = (tri >> 7) & 0x7Fu, c2 = (tri >> 14) & 0x7Fu;\n"
+    "#if !SX_RT_PAIR_FINISH\n"
     "    if (a.arg != 0u) { uint c = c0; c0 = c2; c2 = c; }\n"
-    "    uint3 i = uint3(rt_corner_half(src, a, at + 2u * (base + c0)), rt_corner_half(src, a, at + 2u * (base + c1)), rt_corner_half(src, a, at + 2u * (base + c2)));\n"
-    "    if (a.most != 0u && any(i >= uint3(a.most))) {\n"
-    "        atomic_fetch_add_explicit(&diag[3], 1u, memory_order_relaxed);\n"
-    "        return uint3(0u);\n"
+    "#endif\n"
+    "    RtIndex3 i;\n"
+    "#if SX_RT_ROW && !defined(SX_RT_NO_HALFWORD)\n"
+    "    // The byte sum is deliberately uint32. A complete 128-halfword\n"
+    "    // window is inside fully mapped dwords. Neither row+127 nor limit*2\n"
+    "    // can overflow: row is 31 bits and the CPU caps limit at 30 bits.\n"
+    "    uint row = (a.bias + at + 2u * base) >> 1;\n"
+    "    if (row + 127u < 2u * a.limit) {\n"
+    "        const device ushort *indices = (const device ushort *)src + row;\n"
+    "        i = RtIndex3(indices[c0],indices[c1],indices[c2]);\n"
+    "    } else\n"
+    "#endif\n"
+    "    {\n"
+    "        i = RtIndex3(rt_corner_half(src, a, at + 2u * (base + c0)), rt_corner_half(src, a, at + 2u * (base + c1)), rt_corner_half(src, a, at + 2u * (base + c2)));\n"
     "    }\n"
+    "#if !SX_RT_PAIR_FINISH\n"
+    "    if (a.most != 0u && any(i >= RtIndex3(a.most))) {\n"
+    "        atomic_fetch_add_explicit(&diag[3], 1u, memory_order_relaxed);\n"
+    "        return RtIndex3(0u);\n"
+    "    }\n"
+    "#endif\n"
     "    return i;\n"
     "}\n"
+    "#if SX_RT_TABLE && SX_RT_REC_PAIR && SX_RT_ROW && !defined(SX_RT_NO_SHARED) && !defined(SX_RT_NO_HALFWORD)\n"
+    "#define SX_RT_FULL_TABLE 1\n"
+    "static inline RtIndex3 full_corners(const device uint *src, constant Args &a, uint tri, uint table,\n"
+    "        device atomic_uint *diag, thread uint2 &block) {\n"
+    "    uint rec = 12u + 16u * (tri >> 21);\n"
+    "    if (block.x != rec) {\n"
+    "        uint r = (a.bias + rec) >> 2;\n"
+    "        uint2 pair = uint2(*(const device packed_uint2 *)(src + r));\n"
+    "        block.x = rec;\n"
+    "        block.y = table + ((pair.x & 0x4000u) << 2) + (pair.y & 0xFFFFu);\n"
+    "    }\n"
+    "    uint row = block.y;\n"
+    "    const device ushort *indices = (const device ushort *)src + row;\n"
+    "    uint c0 = tri & 127u, c1 = (tri >> 7) & 127u, c2 = (tri >> 14) & 127u;\n"
+    "#if !SX_RT_PAIR_FINISH\n"
+    "    if (a.arg != 0u) { uint tmp=c0; c0=c2; c2=tmp; }\n"
+    "#endif\n"
+    "    RtIndex3 i = RtIndex3(indices[c0],indices[c1],indices[c2]);\n"
+    "#if !SX_RT_PAIR_FINISH\n"
+    "    if (a.most != 0u && any(i >= RtIndex3(a.most))) {\n"
+    "        atomic_fetch_add_explicit(&diag[3], 1u, memory_order_relaxed);\n"
+    "        return RtIndex3(0u);\n"
+    "    }\n"
+    "#endif\n"
+    "    return i;\n"
+    "}\n"
+    "#endif\n"
     "kernel void rt_indices(const device uint *src [[buffer(0)]], device uint *out [[buffer(1)]],\n"
     "                       constant Args &a [[buffer(2)]], device atomic_uint *diag [[buffer(3)]],\n"
     "                       uint p [[thread_position_in_grid]]) {\n"
@@ -5928,14 +5994,78 @@ static const char *const RT_DECODE_SOURCE =
     "    uint blocks = word(src, a, 0u) & 0x1FFFFu;\n"
     "    uint words = word(src, a, 4u);\n"
     "    uint first = 12u + 16u * blocks;\n"
-    "    // Thread-local only, private to this pair. No shared state, reordering,\n"
-    "    // extra reads, changes to dispatch size, barrier, format or padding.\n"
+    "    // Each lane has its own block key and offset. In the proven full-table\n"
+    "    // path it can be seeded from an active peer reading the same buffer.\n"
     "    uint2 block = uint2(0u);\n"
-    "    uint3 x = corners(src, a, 2u * p, first, words, diag, block);\n"
-    "    uint3 y = corners(src, a, 2u * p + 1u, first, words, diag, block);\n"
+    "    RtIndex3 x, y;\n"
+    "#if SX_RT_FULL_TABLE\n"
+    "    // Uniform proof from the two original header words and the CPU limit.\n"
+    "    // Block words end at (32764+15)/4 + 1 = 8195. A decoded corner\n"
+    "    // cannot exceed 131071+127. The table offset wraps BEFORE widening.\n"
+    "    uint table = (a.bias + first + 4u * words) >> 1;\n"
+    "    uint begin = (a.bias + first) >> 2;\n"
+    "    if (a.limit >= 8196u && a.count <= words && begin <= a.limit &&\n"
+    "        a.count <= a.limit - begin && table + 131198u < 2u * a.limit) {\n"
+    "        uint t = 2u * p;\n"
+    "        uint k = begin + t;\n"
+    "        uint left = src[k];\n"
+    "        bool more = t + 1u < a.count;\n"
+    "        uint right = more ? src[k + 1u] : 0u;\n"
+    "#if SX_RT_BLOCK_SEED\n"
+    "        // Only the first active lane reads its left triangle's record.\n"
+    "        // Use the actual first active p, including a partial final SIMD group.\n"
+    "        // All lanes reconverge before either broadcast. full_corners always\n"
+    "        // compares the key and loads a different record on a mismatch.\n"
+    "        uint leader = simd_broadcast_first(p);\n"
+    "        uint seed = 12u + 16u * (left >> 21);\n"
+    "        uint offset = 0u;\n"
+    "        if (p == leader) {\n"
+    "            uint r = (a.bias + seed) >> 2;\n"
+    "            uint2 pair = uint2(*(const device packed_uint2 *)(src + r));\n"
+    "            offset = ((pair.x & 0x4000u) << 2) | (pair.y & 0xFFFFu);\n"
+    "        }\n"
+    "        block.x = simd_broadcast_first(seed);\n"
+    "        block.y = table + simd_broadcast_first(offset);\n"
+    "#endif\n"
+    "        x = full_corners(src,a,left,table,diag,block);\n"
+    "        y = more ? full_corners(src,a,right,table,diag,block) : RtIndex3(0u);\n"
+    "    } else\n"
+    "#endif\n"
+    "    {\n"
+    "        x = corners(src, a, 2u * p, first, words, diag, block);\n"
+    "        y = corners(src, a, 2u * p + 1u, first, words, diag, block);\n"
+    "    }\n"
+    "#if SX_RT_PAIR_FINISH\n"
+    "    // Resolve both gathers before the first optional diagnostic. Every\n"
+    "    // corner is a ushort. Most==0 wraps to UINT_MAX, and missing\n"
+    "    // triangles are zero, so neither contributes a spurious diagnostic.\n"
+    "#if SX_RT_HALF_OUTPUT\n"
+    "    // 0 denotes no limit. Most values above 65535 accept all ushort indices.\n"
+    "    ushort upper = ushort(min(a.most - 1u, 65535u));\n"
+    "#else\n"
+    "    uint upper = a.most - 1u;\n"
+    "#endif\n"
+    "    RtIndex highX = max(max(x.x,x.y),x.z);\n"
+    "    RtIndex highY = max(max(y.x,y.y),y.z);\n"
+    "    if (max(highX,highY) > upper) {\n"
+    "        if (highX > upper) { atomic_fetch_add_explicit(&diag[3],1u,memory_order_relaxed); x = RtIndex3(0u); }\n"
+    "        if (highY > upper) { atomic_fetch_add_explicit(&diag[3],1u,memory_order_relaxed); y = RtIndex3(0u); }\n"
+    "    }\n"
+    "    if (a.arg != 0u) {\n"
+    "        RtIndex u=x.x, v=y.x; x.x=x.z; y.x=y.z; x.z=u; y.z=v;\n"
+    "    }\n"
+    "#endif\n"
+    "#if SX_RT_HALF_OUTPUT && SX_RT_PAIR_FINISH\n"
+    "    // Metal stores the low half first. Retain the three original uint\n"
+    "    // stores, including modulo-32-bit address arithmetic at the boundary.\n"
+    "    out[3u * p] = as_type<uint>(ushort2(x.x,x.y));\n"
+    "    out[3u * p + 1u] = as_type<uint>(ushort2(x.z,y.x));\n"
+    "    out[3u * p + 2u] = as_type<uint>(ushort2(y.y,y.z));\n"
+    "#else\n"
     "    out[3u * p] = x.x | (x.y << 16);\n"
     "    out[3u * p + 1u] = x.z | (y.x << 16);\n"
     "    out[3u * p + 2u] = y.y | (y.z << 16);\n"
+    "#endif\n"
     "}\n"
     "kernel void rt_positions(const device uint *src [[buffer(0)]], device uint *out [[buffer(1)]],\n"
     "                         constant Args &a [[buffer(2)]], device atomic_uint *diag [[buffer(3)]],\n"
@@ -6032,22 +6162,59 @@ static id<MTLComputePipelineState> rt_decode_pipeline(u64 pass)
     static id<MTLComputePipelineState> made[5];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSError *e = nil;
-        MTLCompileOptions *opts = [MTLCompileOptions new];
-        opts.mathMode = MTLMathModeSafe;
         const char *share = getenv("WINMAC_RT_PAIR_BLOCK");
         const char *halfword = getenv("WINMAC_RT_HALF_INDEX");
         NSMutableDictionary *flags = [NSMutableDictionary dictionary];
         if (share && strcmp(share, "1")) flags[@"SX_RT_NO_SHARED"] = @1;
         if (halfword && strcmp(halfword, "1")) flags[@"SX_RT_NO_HALFWORD"] = @1;
-        opts.preprocessorMacros = flags;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:RT_DECODE_SOURCE] options:opts error:&e];
-        if (!l) fprintf(stderr, "winmac_metal: the structure inputs' decode library failed: %s\n", e.localizedDescription.UTF8String ?: "?");
+        const char *rec_pair = getenv("WINMAC_RT_REC_PAIR");
+        const char *row = getenv("WINMAC_RT_INDEX_ROW");
+        flags[@"SX_RT_REC_PAIR"] = @((int)(!rec_pair || !strcmp(rec_pair, "1")));
+        flags[@"SX_RT_ROW"] = @((int)(!row || !strcmp(row, "1")));
+        const char *sx_rt_table = getenv("WINMAC_RT_TABLE");
+        flags[@"SX_RT_TABLE"] = @((int)(!sx_rt_table || !strcmp(sx_rt_table, "1")));
+        const char *sx_rt_pair_finish = getenv("WINMAC_RT_PAIR_FINISH");
+        flags[@"SX_RT_PAIR_FINISH"] = @((int)(!sx_rt_pair_finish || !strcmp(sx_rt_pair_finish, "1")));
+        const char *sx_rt_block_seed = getenv("WINMAC_RT_BLOCK_SEED");
+        flags[@"SX_RT_BLOCK_SEED"] = @((int)(sx_rt_block_seed && !strcmp(sx_rt_block_seed, "1")));
+        const char *sx_rt_half_output = getenv("WINMAC_RT_HALF_OUTPUT");
+        flags[@"SX_RT_HALF_OUTPUT"] = @((int)(!sx_rt_half_output || !strcmp(sx_rt_half_output, "1")));
         static const char *const names[5] = { "rt_indices", "rt_positions", "rt_plain_indices16", "rt_plain_indices32", "rt_float3_positions" };
-        for (int i = 0; i < 5; i++) {
-            id<MTLFunction> f = [l newFunctionWithName:[NSString stringWithUTF8String:names[i]]];
-            made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
-            if (!made[i]) fprintf(stderr, "winmac_metal: the decode pipeline %s failed: %s\n", names[i], e.localizedDescription.UTF8String ?: "?");
+        // A failure in one optional kernel can invalidate the shared library.
+        // Retry only missing entries with a fresh compilation and no optional
+        // packed-index code. Never publish a failed or undersized pipeline.
+        for (unsigned retry = 0; retry < 2; ++retry) {
+            MTLCompileOptions *opts = [MTLCompileOptions new];
+            opts.mathMode = MTLMathModeSafe;
+            if (!retry) opts.preprocessorMacros = flags;
+            else opts.preprocessorMacros = @{@"SX_RT_NO_SHARED": @1, @"SX_RT_NO_HALFWORD": @1,
+                @"SX_RT_REC_PAIR": @0, @"SX_RT_ROW": @0, @"SX_RT_TABLE": @0,
+                @"SX_RT_PAIR_FINISH": @0, @"SX_RT_BLOCK_SEED": @0,
+                @"SX_RT_HALF_OUTPUT": @0, @"SX_RT_HEADER_PAIR": @0};
+            NSError *library_error = nil;
+            id<MTLLibrary> library = [device newLibraryWithSource:[NSString stringWithUTF8String:RT_DECODE_SOURCE]
+                                                         options:opts error:&library_error];
+            if (!library) {
+                fprintf(stderr, "winmac_metal: RT decode %s library unavailable: %s\n",
+                        retry ? "fallback" : "primary", library_error.localizedDescription.UTF8String ?: "?");
+                continue;
+            }
+            BOOL missing = NO;
+            for (int i = 0; i < 5; ++i) {
+                if (made[i]) continue;
+                NSError *pipeline_error = nil;
+                id<MTLFunction> f = [library newFunctionWithName:[NSString stringWithUTF8String:names[i]]];
+                id<MTLComputePipelineState> p = f ?
+                    [device newComputePipelineStateWithFunction:f error:&pipeline_error] : nil;
+                if (p && p.maxTotalThreadsPerThreadgroup >= 64) made[i] = p;
+                else {
+                    missing = YES;
+                    fprintf(stderr, "winmac_metal: RT decode %s pipeline %s unavailable: %s\n",
+                            retry ? "fallback" : "primary", names[i],
+                            pipeline_error.localizedDescription.UTF8String ?: "missing function or unsupported width");
+                }
+            }
+            if (!missing) break;
         }
     });
     return pass < 5 ? made[pass] : nil;
@@ -6133,7 +6300,8 @@ static id<MTLComputePipelineState> rt_positions_pipeline(void)
         opts.mathMode = MTLMathModeSafe;
         id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:RT_POSITIONS_SOURCE] options:opts error:&e];
         id<MTLFunction> f = [l newFunctionWithName:@"rt_positions"];
-        made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+        id<MTLComputePipelineState> p = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+        if (p && p.maxTotalThreadsPerThreadgroup >= 64) made = p;
         if (!made) fprintf(stderr, "winmac_metal: the triangles' positions pipeline failed: %s\n", e.localizedDescription.UTF8String ?: "?");
     });
     return made;
@@ -8534,16 +8702,20 @@ static NTSTATUS submit(void *p)
             }
             case K_RT_DECODE: {
                 if (len != 10 || o[0] > 4 || !o[1] || !o[3]) { ok = 0; break; }
-                id<MTLComputePipelineState> dp = rt_decode_pipeline(o[0]);
+                // Zero work needs no pipeline. Reject a nonrepresentable
+                // count before pair rounding can turn UINT64_MAX into zero.
+                if (!o[5]) break;
+                if (o[5] > UINT32_MAX) { ok = 0; break; }
                 __unsafe_unretained id<MTLBuffer> dsrc = OBJ(o[1]), dout = OBJ(o[3]);
-                // A pair of 16-bit triangles is 12 bytes of output, as is one vertex or one 32-bit triangle.
                 u64 dthreads = (o[0] == 0 || o[0] == 2) ? (o[5] + 1) / 2 : o[5];
-                if (!dp || !dthreads) break;
+                id<MTLComputePipelineState> dp = rt_decode_pipeline(o[0]);
+                if (!dp) { ok = 0; break; }
                 id<MTLBuffer> rdiag = rt_diag_buffer();
                 if (!rdiag) { ok = 0; break; }
-                // The source is bound on 16 bytes and the rest is the kernel's bias.
                 u64 dat = o[2] & ~15ull;
-                if (o[2] >= dsrc.length || o[4] % 4 || o[4] + 12 * dthreads > dout.length || o[5] > 0xffffffffull) { ok = 0; break; }
+                const u64 decode_bytes = dout.length;
+                if (o[2] >= dsrc.length || o[4] % 4 || o[4] > decode_bytes ||
+                    dthreads > (decode_bytes - o[4]) / 12) { ok = 0; break; }
                 // A source that is no longer mapped is read as zeros: indices 0 0 0, positions at one point.
                 u64 dlimit = (o[8] && o[1] == o[8]) ? 0 : (dsrc.length - dat) / 4;
                 if (!dlimit) { u64 k = atomic_fetch_add(&rt_emptied, 1);
@@ -8605,11 +8777,16 @@ static NTSTATUS submit(void *p)
             case K_RT_POSITIONS: {
                 if (len != 7 + RT_GEOMETRY_WORDS || !o[0]) { ok = 0; break; }
                 const u64 *g = o + 6;
-                id<MTLComputePipelineState> pp = rt_positions_pipeline();
                 u64 ptriangles = g[7];
-                if (!pp || !ptriangles || !g[0] || !o[4]) break;
+                if (!ptriangles) break;
+                if (!g[0] || !o[4] || o[4] > UINT32_MAX || o[2] > UINT32_MAX ||
+                    o[3] > UINT32_MAX || ptriangles > UINT32_MAX ||
+                    o[3] + ptriangles > (UINT32_MAX - o[2]) / 36u) { ok = 0; break; }
+                id<MTLComputePipelineState> pp = rt_positions_pipeline();
+                if (!pp) { ok = 0; break; }
                 __unsafe_unretained id<MTLBuffer> pvb = OBJ(g[0]), pib = (g[6] && g[4]) ? OBJ(g[4]) : nil, ppool = OBJ(o[0]);
-                if (o[1] % 16 || o[2] % 4 || o[1] + o[2] + 36 * (o[3] + ptriangles) > ppool.length || g[1] >= pvb.length || (pib && g[5] >= pib.length)) { ok = 0; break; }
+                if (o[1] % 16 || o[2] % 4 || o[1] > ppool.length ||
+                    o[2] + 36 * (o[3] + ptriangles) > ppool.length - o[1] || g[1] >= pvb.length || (pib && g[5] >= pib.length)) { ok = 0; break; }
                 // Title memory that is no longer mapped is read as zeros, as a decode pass reads it.
                 int pgone = o[5] && (g[0] == o[5] || (pib && g[4] == o[5]));
                 u64 pvat = g[1] & ~15ull, piat = g[5] & ~15ull;
