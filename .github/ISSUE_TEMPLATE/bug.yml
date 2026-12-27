@@ -1,0 +1,39 @@
+name: Report a problem
+description: Trouble with setup, rendering or frame pacing? English and Chinese are welcome.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please keep game files, saves, caches and full logs off GitHub. Remove usernames and paths from any error text.
+  - type: input
+    id: system
+    attributes:
+      label: Mac and macOS version
+      placeholder: M5 Pro, 48 GB, macOS 27.3
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Launcher, Silvex and WinMac versions
+      placeholder: V20, Silvex 1.2.3, WinMac 1.3-6
+  - type: dropdown
+    id: stage
+    attributes:
+      label: When did it happen?
+      options:
+        - Opening the app or choosing a folder
+        - Preparing shaders (1/2)
+        - Building pipelines (2/2)
+        - Starting the game
+        - Playing
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: What happened?
+      description: Describe what you saw, how to reproduce it and whether it happens again on the next launch.
+    validations:
+      required: true
