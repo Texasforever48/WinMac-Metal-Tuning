@@ -6,13 +6,14 @@
 // values and the command-buffer work budget are still checked on the GPU.
 typedef struct {
     uint64_t jobs, end;
-    int consecutive, all_single;
+    int consecutive, all_single, fixed_limit, common_limit;
+    uint32_t limit;
 } NativeComputePlan;
 
 static inline NativeComputePlan native_compute_plan(const uint64_t *w, uint64_t at, uint64_t words,
     const uint64_t *offsets, uint64_t k, uint64_t indirect, int direct_mode, int eligible)
 {
-    NativeComputePlan p = {0, at, eligible, eligible};
+    NativeComputePlan p = {0, at, eligible, eligible, eligible, eligible, 0};
     while (p.end < words) {
         const uint64_t h = w[p.end], kind = h & 0xffff, n = (h >> 16) & 0xffff;
         if (!n || n > words - p.end) { p.consecutive = p.all_single = 0; break; }
@@ -21,6 +22,11 @@ static inline NativeComputePlan native_compute_plan(const uint64_t *w, uint64_t 
             const uint64_t *op = w + p.end + 1;
             if (!offsets[k] && op[1] && op[4] && !direct_dispatch(op, direct_mode)) {
                 ++p.jobs;
+                p.fixed_limit &= op[7] == 65535u;
+                // WinMac's widest() may yield 2^20, not 65535. Never infer
+                // the transmitted cap from the host or narrow a wide grid.
+                if (p.jobs == 1) p.limit = (uint32_t)op[7];
+                p.common_limit &= op[7] == p.limit;
                 if (op[4] != 1 || op[5] || (op[2] & 3) || !op[8] || !op[13] || !op[14] || !op[15])
                     p.consecutive = p.all_single = 0;
             } else {

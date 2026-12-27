@@ -14,6 +14,29 @@ static inline int native_depth_span(const uint64_t *cmd, uint64_t left, uint64_t
     }
     return 1;
 }
+// Called only after validating a full depth upload, including all layers
+// and the matching mode 4 when paired. Accept only emit_clear's complete
+// standalone K_PASS + K_END_PASS, never a draw pass, view, or barrier.
+static inline int native_depth_clear_after(const uint64_t *next, uint64_t left,
+        uint64_t root, uint64_t width, uint64_t height, uint64_t layers, int paired) {
+    if (left < 54 || next[0] != (5u | (53u << 16)) || next[53] != (6u | (1u << 16)) ||
+        !root || !width || !height || (layers != 1 && layers != 3 && layers != 6)) return 0;
+    const uint64_t *p = next + 1;
+    if (p[40] != root || p[41] || p[42] != 1 || p[48] != width || p[49] != height ||
+        p[50] != 1 || p[51] != layers) return 0;
+    if (paired ? (layers != 1 || p[44] != root || p[45] || p[46] != 1) :
+                 (p[44] || p[45] || p[46] || p[47])) return 0;
+    for (int i = 0; i < 40; ++i) if (p[i]) return 0;
+    return 1;
+}
+
+// Only for a complete mode 1+5 pair accepted by native_read_pair_ok.
+// Two adjacent texels per lane, with no tail access or bounds branch.
+static inline int native_depth_dual_shape(uint64_t mode, uint64_t width, uint64_t height) {
+    return mode == 1 && width && !(width & 1u) && height &&
+        width <= 16384 && height <= 16384 && width * height >= 262144;
+}
+
 #ifdef __OBJC__
 static inline int native_depth_source_ok(id<MTLTexture> s, id<MTLTexture> d) {
     if (!s || !d || s == d || s.parentTexture || d.parentTexture ||
@@ -308,5 +331,35 @@ static id<MTLComputePipelineState> native_read_pair_pipeline(unsigned is32) {
         }
     });
     return state[is32 != 0];
+}
+
+// One 16x8 threadgroup covers a 32x8 region. Make both independent
+// fetches available before the first conversion. Keep V21's scalar
+// float arithmetic, stencil width and write types for both texels.
+// Compile separately so a failure cannot disable either V21 pipeline.
+static id<MTLComputePipelineState> native_depth_dual_pipeline(void) {
+    static id<MTLComputePipelineState> state;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
+        "kernel void depth_dual16(texture2d<float,access::read> z [[texture(0)]],\n"
+        "   texture2d<uint,access::write> d [[texture(1)]],texture2d<uint,access::read> v [[texture(2)]],\n"
+        "   texture2d<uint,access::write> s [[texture(3)]],uint2 tid [[thread_position_in_grid]]) {\n"
+        "   uint2 p = uint2(tid.x*2u, tid.y), q = p + uint2(1u,0u);\n"
+        "   uint a = v.read(p).x; float x = z.read(p).x;\n"
+        "   uint b = v.read(q).x; float y = z.read(q).x;\n"
+        "   d.write(uint4(uint(saturate(x)*65535.0f + 0.5f),0,0,0),p);\n"
+        "   s.write(uint4(a,0,0,0),p);\n"
+        "   d.write(uint4(uint(saturate(y)*65535.0f + 0.5f),0,0,0),q);\n"
+        "   s.write(uint4(b,0,0,0),q); }\n";
+        NSError *error = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&error];
+        id<MTLFunction> fn = [lib newFunctionWithName:@"depth_dual16"];
+        id<MTLComputePipelineState> p = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+        if (p && p.threadExecutionWidth == 32 && p.maxTotalThreadsPerThreadgroup >= 128) state = p;
+        else fprintf(stderr, "winmac_metal: depth dual fallback: %s\n",
+                     error.localizedDescription.UTF8String ?: "unsupported");
+    });
+    return state;
 }
 #endif
