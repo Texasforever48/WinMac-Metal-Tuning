@@ -9,8 +9,8 @@ __pycache__/
 *.so
 *.zip
 /release/
-/V20-package/
-/V20-bridges/
+/V[0-9]*-package/
+/V[0-9]*-bridges/
 *.dmg
 *.pkg
 *.log
