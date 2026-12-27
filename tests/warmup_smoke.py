@@ -23,7 +23,7 @@ STUBS = ("tools/macos/play-main-mac.sh", "tools/macos/winmac.sh", "tools/macos/p
 MOCK = r"""#!/bin/bash
 set -eu
 base=$(cd .. && pwd -P)
-session="$base/V20 测试/session"
+session="$base/V23 测试/session"
 cache="$session/Cache"
 archive="$session/MetalCache/metal-cache-test"
 printf '%s\n' "$WINMAC_PREWARM" >> calls
@@ -61,7 +61,7 @@ esac
 
 
 def smoke_test(app, source, root):
-    engine, game, support = root / "模拟 WinMac", root / "游戏 目录/Game", root / "V20 测试"
+    engine, game, support = root / "模拟 WinMac", root / "游戏 目录/Game", root / "V23 测试"
     game.mkdir(parents=True)
     for name in GAME_FILES:
         (game / name).touch()
@@ -76,7 +76,7 @@ def smoke_test(app, source, root):
     (engine / ".silvex-prebuilt").write_text("1.3-6\n")
     (engine / "tools/macos/repro-native.sh").write_text(MOCK, encoding="utf-8")
     env = {"HOME": str(root), "TMPDIR": str(root) + "/", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
-    command = [app / "Contents/MacOS/WinMacV20", "--warm", "--engine", engine,
+    command = [app / "Contents/MacOS/WinMacV23", "--warm", "--engine", engine,
                "--game", game, "--support", support]
 
     def run(expected, scenario="normal", success=True):
@@ -101,7 +101,7 @@ def smoke_test(app, source, root):
     cache = session / "Cache"
     (cache / "pipelines/prebuilt-metal-pipelines.txt").unlink()
     run(("pipelines",))
-    (cache / "v20-only.stamp").unlink()
+    (cache / "v23-only.stamp").unlink()
     run(both, "cached")
     (session / "MetalCache/metal-cache-test/pipelines-c-00.metallib").unlink()
     run(both)
@@ -112,17 +112,17 @@ def smoke_test(app, source, root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("app", type=Path, help="Packaged V20 .app")
+    parser.add_argument("app", type=Path, help="Packaged V23 .app")
     parser.add_argument("--engine", type=Path, default=DEFAULT_ENGINE, help="Read five local helpers only")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="V20 预热 ") as temp:
+    with tempfile.TemporaryDirectory(prefix="V23 预热 ") as temp:
         smoke_test(args.app.expanduser().resolve(strict=True), args.engine.expanduser().resolve(strict=True),
                    Path(temp).resolve())
-    print("V20 mock warmup passed stage order, error handling, retries, reuse and cache recovery.")
+    print("V23 mock warmup passed stage order, error handling, retries, reuse and cache recovery.")
 
 
 if __name__ == "__main__":
     try:
         main()
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
-        sys.exit(f"V20 warmup smoke test failed: {exc}")
+        sys.exit(f"V23 warmup smoke test failed: {exc}")

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Offline smoke test for the packaged V20 app using empty temporary game files."""
+"""Offline smoke test for the packaged V23 app using empty temporary game files."""
 
 import argparse
 import hashlib
@@ -37,7 +37,17 @@ def expected_profile(engine, game, support):
         return "Z:" + str(path).replace("/", "\\")
 
     values = json.loads((REPO / "app/profile.json").read_bytes())
-    require(len(values) == 92, "Unexpected number of fixed V20 settings")
+    require(len(values) == 92, "Unexpected number of fixed V23 settings")
+    require(all("/" not in value and "\\" not in value for value in values.values()),
+            "Machine-specific path in the portable preset")
+    test_only = {"WINMAC_NATIVE_SAMPLE", "WINMAC_METAL_GPU_TIMES", "WINMAC_RT_DUP_METRICS",
+                 "WINMAC_NATIVE_GPU_PROBE", "WINMAC_METAL_CPU_TIMES", "WINMAC_NATIVE_SHADOW_LIFT",
+                 "WINMAC_CLAMP_MATH"}
+    require(test_only.isdisjoint(values), "Diagnostic or experimental switch in the V23 preset")
+    defaults = dict(WINMAC_FRAME_HZ="24", WINMAC_FRAME_RATE="24", WINMAC_OUTPUT="1920x1080",
+                    WINMAC_RENDER_SIZE="1920x1080", WINMAC_NATIVE_AA="1", WINMAC_METAL4_CMD="1",
+                    RAYS="1", WINMAC_PREWARM="0")
+    require(defaults.items() <= values.items(), "Unexpected V23 gameplay defaults")
     metal, session = support / "metal", support / "session"
     values.update(
         BRIDGE_DIR=os.path.relpath(metal, engine / "target"),
@@ -50,7 +60,7 @@ def expected_profile(engine, game, support):
         WINMAC_CACHE_DIR=str(session / "Cache"),
         WINMAC_METAL_CACHE=str(session / "MetalCache"),
     )
-    require(len(values) == 101, "V20 profile contains a path override")
+    require(len(values) == 101, "V23 profile contains a path override")
     return values
 
 
@@ -70,9 +80,9 @@ def verify_products(app, engine, metal):
 
 
 def smoke_test(app, engine, scratch):
-    executable = app / "Contents/MacOS/WinMacV20"
-    require(executable.is_file() and os.access(executable, os.X_OK), "Missing WinMacV20 executable")
-    fixtures, support = scratch / "测试 游戏", scratch / "V20 运行目录"
+    executable = app / "Contents/MacOS/WinMacV23"
+    require(executable.is_file() and os.access(executable, os.X_OK), "Missing WinMacV23 executable")
+    fixtures, support = scratch / "测试 游戏", scratch / "V23 运行目录"
     session = support / "session"
     env = {"HOME": str(scratch), "TMPDIR": str(scratch) + "/", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
 
@@ -112,7 +122,7 @@ def smoke_test(app, engine, scratch):
         require(isinstance(values, dict), f"{mode} did not return a JSON object")
         expected = expected_profile(install, resolved, destination)
         differences = sorted(k for k in set(values) | set(expected) if values.get(k) != expected.get(k))
-        require(values == expected, f"{mode} differs from the V20 profile for {differences}")
+        require(values == expected, f"{mode} differs from the V23 profile for {differences}")
 
     for incomplete in invalid:
         invoke("--check", folder=incomplete, reject=True)
@@ -135,7 +145,7 @@ def smoke_test(app, engine, scratch):
     for name in [f"{sub}/example" for sub in DATA_DIRS] + ["Saves/controls.ini", "Saves/7952987A/settings.ini"]:
         file = session / name
         with file.open("xb") as handle:
-            handle.write(b"# temporary V20 test marker\n")
+            handle.write(b"# temporary V23 test marker\n")
         sentinels[file] = fingerprint(file)
     paths = support / "paths.json"
     paths_before = fingerprint(paths)
@@ -166,13 +176,13 @@ def main():
     app = args.app.expanduser().resolve(strict=True)
     engine = args.engine.expanduser().resolve(strict=True)
     require(app.suffix == ".app" and app.is_dir(), "Expected a macOS .app directory")
-    with tempfile.TemporaryDirectory(prefix="V20 测试 ") as temp:
+    with tempfile.TemporaryDirectory(prefix="V23 测试 ") as temp:
         smoke_test(app, engine, Path(temp).resolve())
-    print("V20 passed offline checks for folder selection, 101 settings, seven runtime files and isolated user data.")
+    print("V23 passed offline checks for folder selection, 101 settings, seven runtime files and isolated user data.")
 
 
 if __name__ == "__main__":
     try:
         main()
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
-        sys.exit(f"V20 smoke test failed: {exc}")
+        sys.exit(f"V23 smoke test failed: {exc}")
