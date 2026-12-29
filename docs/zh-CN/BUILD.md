@@ -1,49 +1,30 @@
-# 从源码构建 WinMac V23
+# 从源码构建 WinMac V24
 
-[English](../BUILD.md) · [安装说明](../../README.zh-CN.md) · [渲染改进](RENDERING.md) · [测试结果](RESULTS.md)
+[English](../BUILD.md) · [安装说明](../../README.zh-CN.md)
 
-使用装有 macOS 26.4 或更高版本的 Apple Silicon Mac。准备好 Python 3.9 及以上版本，以及带 macOS 26 或更新版 SDK 的 Xcode 或命令行工具。V23 发布版使用 Apple Clang 21、Swift 6.4.2 和 macOS 27.2 SDK 构建。
-
-以下命令都在仓库根目录运行。每次构建请指定一个**尚不存在的输出目录**，放在游戏和引擎目录之外。构建可以离线完成，无需安装 Silvex 或游戏。
-
-## 构建应用
+使用搭载 Apple 芯片的 Mac、macOS 26.4 或更高版本、Python 3.9+，以及带有 macOS 26 或更新版 SDK 的 Apple 命令行工具。构建无需游戏或已安装的引擎。以下命令从仓库根目录运行，请使用游戏和引擎目录之外的新输出目录。
 
 ```sh
-python3 -I -B build/package.py --output ../V23-package
+python3 -I -B build/package.py --output ../V24-package
 ```
 
-输出目录中会生成 `WinMac V23.app` 和 `WinMac-V23-macOS-arm64.zip`。[打包脚本](../../build/package.py) 会构建两个 Metal 桥接库，编译 [Swift 启动器](../../app/)，打包[画质预设](../../app/profile.json)和许可声明，最后为应用添加本机临时签名。修改启动器或预设后，请重新打包。
-
-## 单独编译 Metal 渲染桥
-
-调试渲染代码时，可以只编译两个桥接库，省去应用打包步骤。
+要核对两份 Metal 库是否与发行版一致，请使用 Apple Clang 21.0.0（clang-2100.4.1.1）和 macOS 27.2 SDK。若已选中这套命令行工具，可省略第一行。
 
 ```sh
-python3 -I -B build/rebuild.py --output ../V23-bridges
+export DEVELOPER_DIR=/Library/Developer/CommandLineTools
+python3 -I -B build/rebuild.py --verify-reference --output ../V24-bridges
+python3 -I -B build/package.py --verified-metal ../V24-bridges --output ../V24-verified
 ```
 
-[构建脚本](../../build/rebuild.py) 读取 [metal-bridge.sh](../../bridge-src/tools/macos/metal-bridge.sh) 中的 Objective-C 源码，不执行该 Shell 脚本。它会用[渲染桥源码](../../bridge-src/)在 `../V23-bridges/` 下生成两个库。
+工具链或 SDK 差异可能导致哈希值不同。复用已有构建时，打包脚本会核对签名和哈希值。自行修改[渲染桥](../../bridge-src/)后，请同步更新[补丁](../../patches/)和 `patches/manifest.json` 中的校验值。
 
-- `arm64-unix/winmac_metal.dylib` 供原生着色器预编译使用。
-- `x86_64-unix/winmac_metal.so` 供 x86-64 Wine 进程使用。
+## 本地验证
 
-[渲染补丁](../../patches/render.patch) 记录了相对 Silvex 1.2.3 所带 WinMac 1.3-6 的改动。源码已包含这些改动，无需给本机引擎打补丁。
-
-## 测试打包后的应用
-
-先在 Silvex 中完成 WinMac 1.3-6 初始化，并退出正在运行的 WinMac 游戏。两个测试会读取本机引擎的五个辅助文件，在临时目录内运行，无需游戏文件。
+第一条命令只读取 GPU 能力和对应配置。第二条需提供自己的引擎安装和游戏目录，会临时导入本机引擎，核对硬件调整前的基础配置。两条命令均不会启动 Wine 或游戏。
 
 ```sh
-python3 -I -B tests/native_smoke.py "../V23-package/WinMac V23.app"
-python3 -I -B tests/warmup_smoke.py "../V23-package/WinMac V23.app"
+"/Applications/WinMac V24.app/Contents/MacOS/WinMacV24" --hardware
+python3 -I -B tests/verify_install.py "/Applications/WinMac V24.app" "/path/to/Game"
 ```
 
-[启动器测试](../../tests/native_smoke.py) 检查路径处理、最终生效的预设，以及存档和缓存隔离。[预热测试](../../tests/warmup_smoke.py) 模拟着色器和管线准备过程，覆盖失败重试和缓存复用。若引擎装在其他位置，可在两条命令末尾分别加上 `--engine "/path/to/WinMac-1.3"`。
-
-要查看本机游戏目录对应的启动配置，请替换下方示例路径。此命令不会启动游戏。
-
-```sh
-"../V23-package/WinMac V23.app/Contents/MacOS/WinMacV23" --check --game "/path/to/Game"
-```
-
-输出中含有本机路径，请勿直接公开。把 `--check` 改为 `--warm`，即可调用 WinMac 准备实际的着色器和管线，不进入游戏。生成的数据保存在 `~/Library/Application Support/WinMac-V23/` 下。画面和帧率仍需进游戏实测。
+请勿公开包含本机路径的输出。应用采用临时签名，未经 Apple 公证。
