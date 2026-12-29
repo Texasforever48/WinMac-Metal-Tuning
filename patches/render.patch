@@ -1281,7 +1281,7 @@
 +    "    return q.r | (q.g << 9u) | (q.b << 18u) | (uint(e) << 27u); }\n"
 --- a/tools/metal/bridge/mtl4-cmd-submit.h
 +++ b/tools/metal/bridge/mtl4-cmd-submit.h
-@@ -6,6 +6,18 @@
+@@ -6,6 +6,20 @@
  // Included by tools/macos/metal-bridge.sh immediately before submit().
  
  #if WINMAC_HAVE_MTL4
@@ -1289,6 +1289,8 @@
 +#include "native-batch.h"
 +#include "native-uniforms.h"
 +#include "native-scratch.h"
++#include "native-short-stream.h"
++#include "native-draw-runs.h"
 +#include "native-rt.h"
 +#include "native-as-grid.h"
 +#include "native-decode.h"
@@ -1300,7 +1302,7 @@
  
  #ifndef GT_ACCEL
  #define GT_ACCEL 0xACCE10ull
-@@ -38,19 +50,782 @@
+@@ -38,19 +52,812 @@
  // encoder and once for the render pass that comes next.
  static int mtl4_alias_due = 0, mtl4_alias_due_render = 0, mtl4_alias_due_pass = 0;
  
@@ -1793,14 +1795,24 @@
 +    "}\n"
 +    "#ifdef SHORT_UNCOUNTED\n"
 +    "struct ShortJob { ulong input; uint offset, bits; };\n"
++    "#ifdef SHORT_STREAM\n"
++    "struct ShortHeader { ulong input; uint output, stride; };\n"
++    "kernel void native_short_draw(device const ShortHeader *stream [[buffer(0)]],\n"
++    "#else\n"
 +    "kernel void native_short_draw(device const ShortJob *jobs [[buffer(0)]],\n"
++    "#endif\n"
 +    "#else\n"
 +    "kernel void native_short_draw(device const ClampJob *jobs [[buffer(0)]],\n"
 +    "#endif\n"
 +    "        device atomic_uint *budget [[buffer(1)]], device uchar *base [[buffer(2)]],\n"
 +    "        uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {\n"
 +    "#ifdef SHORT_UNCOUNTED\n"
++    "#ifdef SHORT_STREAM\n"
++    "    uint2 code = ((device const uint2 *)(stream+1))[tg];\n"
++    "    ShortJob s = { stream->input+code.x, stream->output+tg*stream->stride, code.y };\n"
++    "#else\n"
 +    "    ShortJob s = jobs[tg];\n"
++    "#endif\n"
 +    "    ClampJob r = {s.input, 0ul, s.offset, s.bits & 7u, ((s.bits >> 8) & 4095u) << 2,\n"
 +    "                  ((s.bits >> 3) & 31u) + 1u, 0u, 0u, s.bits >> 20, 0u};\n"
 +    "#else\n"
@@ -1897,6 +1909,26 @@
 +        }
 +    });
 +    return made;
++}
++
++// Only reached after the original short uncounted path is available.
++static id<MTLComputePipelineState> mtl4_short_stream_pipeline(void)
++{
++    static dispatch_once_t once;
++    static id<MTLComputePipelineState> state;
++    dispatch_once(&once, ^{
++        const char *n00 = getenv("WINMAC_METAL_MESH_N00");
++        NSString *source = [NSString stringWithFormat:@"#define SHORT_STREAM 1\n#define SHORT_UNCOUNTED 1\n#define CLAMP_V11 1\n%s%s\n%s",
++            n00 && atoi(n00) ? "#define MESH_N00 1\n" : "", CLAMP_SOURCE, NATIVE_SHORT_DRAW_SOURCE];
++        NSError *err = nil;
++        id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&err];
++        id<MTLFunction> fn = [lib newFunctionWithName:@"native_short_draw"];
++        id<MTLComputePipelineState> ps = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
++        if (ps && ps.threadExecutionWidth==32 && ps.maxTotalThreadsPerThreadgroup>=32) state=ps;
++        else fprintf(stderr,"winmac_metal: short stream unavailable, retaining short draw: %s\n",
++            err.localizedDescription.UTF8String ?: "unsupported width");
++    });
++    return state;
 +}
 +
 +// One group per original job, even in mixed batches. Do not use the
@@ -2091,7 +2123,7 @@
  }
  
  static int mtl4_pass_has_inpass_split(const u64 *w, u64 from, u64 words)
-@@ -243,13 +1018,20 @@
+@@ -243,13 +1050,20 @@
          }
  
          // Pre-scan stream for TLAB, indirect scratch, rect expansion, and RT scratch budgets.
@@ -2113,7 +2145,7 @@
              if (k == K_DISPATCH && l == 12) {
                  tlab_bytes += (w[i + 5] + 15) & ~15ull;
              } else if (k == K_ARGS && l == 6) {
-@@ -260,6 +1042,7 @@
+@@ -260,6 +1074,7 @@
                  indirect++;
                  u64 bytes = clamp_bytes(w + i + 1, direct_ind_c);
                  scratch_bytes += bytes;
@@ -2121,7 +2153,7 @@
                  if (w[i + 1] == 2) tlab_bytes += (w[i + 13] + 15) & ~15ull;
                  else has_indirect_draws = 1;
              } else if (k == K_EXPAND_RECTS_INDIRECT && l >= 9) {
-@@ -278,8 +1061,11 @@
+@@ -278,8 +1093,11 @@
          u64 done_serial = mtl4_safe_done_serial();
          static id<MTLBuffer> m4_scratch_buf[32];
          static u64 m4_scratch_serial[32];
@@ -2133,7 +2165,7 @@
          u64 scratch_used = 16;
          u64 *clamped_at = NULL;
          int scratch_used_slot = -1;
-@@ -301,6 +1087,14 @@
+@@ -301,6 +1119,14 @@
                      }
                  }
                  if (picked >= 0) {
@@ -2148,7 +2180,7 @@
                      if (!m4_scratch_buf[picked] || m4_scratch_buf[picked].length < want) {
                          if (m4_scratch_buf[picked]) unresident(m4_scratch_buf[picked]);
                          m4_scratch_buf[picked] = [device newBufferWithLength:(NSUInteger)want
-@@ -315,9 +1109,17 @@
+@@ -315,9 +1141,17 @@
                                                    options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
                      if (scratch) make_resident(scratch);
                  }
@@ -2169,7 +2201,7 @@
              }
          }
  
-@@ -417,6 +1219,15 @@
+@@ -417,6 +1251,15 @@
  
          // GPU timestamp profiler state for this CB.
          id gt4_heap = mtl4_gt_acquire(a->words);
@@ -2185,7 +2217,7 @@
          struct gt_rec gt_rec[GT_MAX];
          int gt_n = 0;
          struct gt_rec *gt_cur = NULL;
-@@ -455,6 +1266,150 @@
+@@ -455,6 +1298,162 @@
          MTLScissorRect cur_scs[16];
          u64 cur_sc_n = 0;
          u64 pass_w = 0, pass_h = 0, fp_rp = 0;
@@ -2203,10 +2235,18 @@
 +        static uint64_t ix_runs, ix_saved, ix_groups, pos_groups, rect_calls, rect_capacity, rect_tail;
 +        static uint64_t ix_bins[6], pos_bins[6];
 +        static dispatch_once_t audit_once;
-+        static int mixed_mode, fit_index;
++        static int mixed_mode, fit_index, draw_runs_mode, short_stream_mode;
++        static uint64_t packed_runs, packed_tiles, packed_groups, packed_saved;
++        static uint64_t pos_all, pos_full, pos_mixed, pos_tails, pos_ideal;
++        static uint64_t run_batches, run_jobs, run_saved, run_unfit;
++        static uint64_t ss_batches, ss_jobs, ss_saved, ss_geometry, ss_rebased;
++        static uint64_t ss_small, ss_diverse, ss_other, ss_skipped;
 +        dispatch_once(&audit_once, ^{
 +            const char *mf=getenv("WINMAC_DRAW_MIXED"), *fi=getenv("WINMAC_INDEX_FIT");
 +            mixed_mode = mf && !strcmp(mf,"1");
++            const char *dr=getenv("WINMAC_DRAW_RUNS"), *ss=getenv("WINMAC_SHORT_STREAM");
++            draw_runs_mode = dr && !strcmp(dr,"1");
++            short_stream_mode = !ss || !strcmp(ss,"1");
 +            fit_index = !fi || !strcmp(fi,"1");
 +        });
 +        static uint64_t source_batches, source_jobs, source_saved, source_candidates;
@@ -2312,6 +2352,10 @@
 +            !profile_cpu && scratch_bytes <= UINT32_MAX;
 +        const int grid_xyz = plan_compute && rt_pack && native_grid_xyz();
 +        const int draw_sources = !rt_trace && native_draw_sources_enabled();
++        const int runs_mode = draw_runs_mode && compact && plan_sync && !capture && !rt_trace &&
++            !draw_sources && device.hasUnifiedMemory;
++        const int short_mode = short_stream_mode && compact && plan_sync && !capture && !rt_trace &&
++            !mixed_mode && device.hasUnifiedMemory;
 +        const int pointer_mode = grid_xyz ? native_grid_pointer_mode() : 0;
 +        // Diagnostic only. Preserve the original scheduling at a contended budget by default.
 +        static dispatch_once_t trim_once;
@@ -2336,7 +2380,7 @@
          MTL4RenderPassDescriptor *fg_pass_desc = nil;
          NSUInteger fg_pass_w = 0, fg_pass_h = 0, fg_pass_arr = 1;
          unsigned fg_pipe_writes = 0, fg_draw_writes = 0;
-@@ -468,6 +1423,8 @@
+@@ -468,6 +1467,8 @@
          u64 at = 0;
  
  #define M4_TLAB(ptr, bytes) mtl4_tlab_push(tlab_ptr, tlab_gpu, tlab_cap, &tlab_used, (ptr), (size_t)(bytes), &cb_retain, &unres_list)
@@ -2345,7 +2389,7 @@
  #define M4_GT_PRE() do { \
      if (gt_cur) { \
          gt_cur->pre_copies = gt_pre[0]; gt_cur->pre_fills = gt_pre[1]; \
-@@ -490,8 +1447,18 @@
+@@ -490,8 +1491,18 @@
  #define M4_BLIT_RESET() do { \
      m4_buf_state_reset(&m4_buf_st); m4_tex_state_reset(&m4_tex_st); blit_untracked = 0; \
  } while (0)
@@ -2364,7 +2408,7 @@
          if (tbdr_pipe) { \
              [r4 updateFence:mtl4_rfence afterEncoderStages:M4_ALL_RENDER]; \
              mtl4_rfence_armed = 1; \
-@@ -500,6 +1467,7 @@
+@@ -500,6 +1511,7 @@
              mtl4_rfence_armed = 0; \
          } \
          [r4 endEncoding]; \
@@ -2372,7 +2416,7 @@
          r4 = nil; \
          if (fg_pass_desc) { \
              fg_pass_note_m4_pass(fg_pass_desc, fg_pass_w, fg_pass_h, fg_pass_arr, fg_draw_writes, fg_draw_rev_z); \
-@@ -520,6 +1488,7 @@
+@@ -520,6 +1532,7 @@
          if ((ce4_bar_disp | ce4_bar_blit | ce4_bar_accel) && profile_cpu) atomic_fetch_add(&bar_skipped, 1); \
          [ce4 updateFence:mtl4_fence afterEncoderStages:M4_CE_ALL3]; \
          [ce4 endEncoding]; \
@@ -2380,7 +2424,7 @@
          ce4 = nil; \
          mtl4_alias_due = 1; \
          mtl4_rfence_armed = 0; \
-@@ -544,6 +1513,7 @@
+@@ -544,6 +1557,7 @@
              gt_cur = &gt_rec[gt_n]; memset(gt_cur, 0, sizeof(*gt_cur)); M4_GT_PRE(); \
              gt_cur->kind = 0; \
          } else { gt_cur = NULL; } \
@@ -2388,7 +2432,7 @@
          ce4 = [cb4 computeCommandEncoder]; \
          if (!ce4) { ok = 0; break; } \
          [ce4 setArgumentTable:at_c]; \
-@@ -566,6 +1536,10 @@
+@@ -566,6 +1580,10 @@
  #define M4_PREP_DISPATCH() do { \
      M4_OPEN_CE4(); \
      if (!ok) break; \
@@ -2399,7 +2443,7 @@
      MTLStages _x = ce4_stages_dirty & (MTLStageBlit | MTLStageAccelerationStructure); \
      MTLStages _w = ce4_bar_disp | _x; \
      if (_w) { \
-@@ -582,6 +1556,7 @@
+@@ -582,6 +1600,7 @@
  #define M4_PREP_BLIT() do { \
      M4_OPEN_CE4(); \
      if (!ok) break; \
@@ -2407,7 +2451,7 @@
      MTLStages _x = ce4_stages_dirty & (MTLStageDispatch | MTLStageAccelerationStructure); \
      MTLStages _w = ce4_bar_blit | _x; \
      if (_w) { \
-@@ -599,6 +1574,7 @@
+@@ -599,6 +1618,7 @@
  #define M4_PREP_ACCEL() do { \
      M4_OPEN_CE4(); \
      if (!ok) break; \
@@ -2415,7 +2459,7 @@
      MTLStages _x = ce4_stages_dirty & (MTLStageDispatch | MTLStageBlit); \
      MTLStages _w = ce4_bar_accel | _x; \
      if (_w) { \
-@@ -654,6 +1630,7 @@
+@@ -654,6 +1674,7 @@
      NSMutableArray *_mid_unres = unres_list; unres_list = nil; \
      NSMutableArray<void (^)(int)> *_mid_post = cb_post_done; cb_post_done = nil; \
      id _mid_gth = gt4_heap; gt4_heap = nil; \
@@ -2423,7 +2467,7 @@
      int _mid_gtn = gt_n; gt_n = 0; gt_cur = NULL; \
      struct gt_rec *_mid_gtr = NULL; \
      if (_mid_gth && _mid_gtn > 0) { \
-@@ -680,6 +1657,7 @@
+@@ -680,6 +1701,7 @@
          if (_mid_unres) { for (id<MTLAllocation> _al in _mid_unres) unresident(_al); } \
          (void)_mid_ret; \
          dispatch_semaphore_signal(_mid_sem); \
@@ -2431,7 +2475,7 @@
      }]; \
      atomic_fetch_add(&cb_inflight, 1); \
      atomic_store(&cb_last_commit_ns, now_ns()); \
-@@ -709,7 +1687,9 @@
+@@ -709,7 +1731,9 @@
          } \
      } \
      tlab_ptr = mtl4_tlab_ptr[slot]; tlab_gpu = mtl4_tlab_gpu[slot]; tlab_cap = mtl4_tlab_cap[slot]; tlab_used = 0; \
@@ -2441,7 +2485,7 @@
      blas_cb_count = 0; \
  } while (0)
  
-@@ -724,9 +1704,18 @@
+@@ -724,9 +1748,18 @@
                  if (adj && kind == K_BARRIER && profile_cpu) atomic_fetch_add(&bp_bar, 1);
                  adj = 0;
              }
@@ -2463,7 +2507,7 @@
  
              switch (kind) {
              case K_DISPATCH: {
-@@ -737,6 +1726,7 @@
+@@ -737,6 +1770,7 @@
                  M4_GT_OWN(o[0]);
                  M4_PREP_DISPATCH();
                  if (!ok) break;
@@ -2471,7 +2515,7 @@
                  if (compute_dirty) {
                      int need_bar = (serial_compute == 1)
                          || ((serial_compute == 2 || serial_compute == 3) && cur_cpipe && cur_cpipe != o[0]);
-@@ -763,11 +1753,11 @@
+@@ -763,11 +1797,11 @@
                      cur_cpipe = o[0];
                  }
                  if (o[1] && cur_ch0 != o[1]) {
@@ -2485,7 +2529,7 @@
                      cur_ch1 = o[2];
                  }
                  const void *cbytes = (const void *)(uintptr_t)o[3];
-@@ -870,6 +1860,7 @@
+@@ -870,6 +1904,7 @@
                              // Close current sub-pass and reopen with MTLLoadActionLoad.
                              [r4 updateFence:mtl4_fence afterEncoderStages:M4_ALL_RENDER];
                              [r4 endEncoding];
@@ -2493,7 +2537,7 @@
                              r4 = nil;
                              mtl4_rfence_armed = 0;
                              if (gt4_heap && gt_cur) {
-@@ -883,6 +1874,7 @@
+@@ -883,6 +1918,7 @@
                                  gt_cur = &gt_rec[gt_n]; memset(gt_cur, 0, sizeof(*gt_cur)); M4_GT_PRE();
                                  gt_cur->kind = 1; gt_cur->w = (uint32_t)saved_pw; gt_cur->h = (uint32_t)saved_ph;
                              }
@@ -2501,7 +2545,7 @@
                              r4 = [cb4 renderCommandEncoderWithDescriptor:reopen];
                              if (!r4) { ok = 0; break; }
                              [r4 waitForFence:mtl4_fence beforeEncoderStages:M4_ALL_RENDER];
-@@ -957,17 +1949,20 @@
+@@ -957,17 +1993,20 @@
              case K_FILL: {
                  if (profile_cpu) atomic_fetch_add(&cmd_fill, 1);
                  if (len != 5) { ok = 0; break; }
@@ -2526,7 +2570,7 @@
                  if (blit_coal) {
                      if (!m4_buf_record(&m4_buf_st, dlo, dhi, 1)) blit_untracked = 1;
                  }
-@@ -1076,6 +2071,7 @@
+@@ -1076,6 +2115,7 @@
              }
              case K_INDIRECT: {
                  if (len != 17) { ok = 0; break; }
@@ -2534,7 +2578,7 @@
                  if (o[0] != 2 && fg_pass_desc) {
                      fg_draw_writes |= fg_pipe_writes | (fg_pipe_rev_z >= 0 ? FG_DEPTH_WRITE : 0u);
                      if (fg_pipe_rev_z >= 0) fg_draw_rev_z = fg_pipe_rev_z;
-@@ -1108,54 +2104,74 @@
+@@ -1108,54 +2148,74 @@
                      } else if (clamped_at && clamped_at[k]) {
                          off = clamped_at[k];
                      } else if (scratch && clamped_at) {
@@ -2654,7 +2698,7 @@
                              }
                              if (compute_dirty) {
                                  [ce4 barrierAfterEncoderStages:MTLStageDispatch
-@@ -1163,14 +2179,87 @@
+@@ -1163,14 +2223,87 @@
                                               visibilityOptions:MTL4VisibilityOptionDevice | alias_vis];
                                  compute_dirty = 0;
                              }
@@ -2745,7 +2789,7 @@
                                  M4_RESET_C();
                              } else {
                                  // End and restart compute encoder so the indirect command processor
-@@ -1190,6 +2279,9 @@
+@@ -1190,6 +2323,9 @@
                          if (!ok) break;
                          rt_ind_count = 1;
                      }
@@ -2755,7 +2799,7 @@
                      if (gt_cur) {
                          if (gt_cur->calls == 0) {
                              gt_cur->pipe = o[8]; gt_cur->pipes = 1; gt_cur->last_pipe = o[8];
-@@ -1211,11 +2303,11 @@
+@@ -1211,11 +2347,11 @@
                          cur_cpipe = o[8];
                      }
                      if (o[9] && cur_ch0 != o[9]) {
@@ -2769,7 +2813,7 @@
                          cur_ch1 = o[10];
                      }
                      const void *ibytes = (const void *)(uintptr_t)o[11];
-@@ -1231,10 +2323,12 @@
+@@ -1231,10 +2367,12 @@
                      }
                      MTLSize tg = MTLSizeMake((NSUInteger)o[13], (NSUInteger)o[14], (NSUInteger)o[15]);
                      if (direct) {
@@ -2784,7 +2828,7 @@
                          for (u64 r = 0; r < records; r++) {
                              [ce4 dispatchThreadgroupsWithIndirectBuffer:(sgpu + off + 20 * r)
                                                    threadsPerThreadgroup:tg];
-@@ -1252,7 +2346,7 @@
+@@ -1252,7 +2390,7 @@
                  if (!off || off == ~0ull) break;
                  render_dirty = 1;
                  r_draws += records;
@@ -2793,7 +2837,7 @@
                  if (o[0] == 4 || o[0] == 5) {
                      uint32_t vertices = (uint32_t)o[8], prims = (uint32_t)o[9];
                      if (!vertices || !prims) break;
-@@ -1278,13 +2372,34 @@
+@@ -1278,13 +2416,34 @@
                          [r4 drawMeshThreadgroupsWithIndirectBuffer:(sgpu + rec + 20)
                                         threadsPerObjectThreadgroup:MTLSizeMake(vertices, 1, 1)
                                           threadsPerMeshThreadgroup:MTLSizeMake(prims, 1, 1)];
@@ -2828,7 +2872,7 @@
                      } else if (o[0] == 1) {
                          __unsafe_unretained id<MTLBuffer> ib = OBJ(o[10]);
                          int is_u32 = o[9] != 0;
-@@ -1296,12 +2411,14 @@
+@@ -1296,12 +2455,14 @@
                                            indexBuffer:(ib.gpuAddress + o[11])
                                      indexBufferLength:(NSUInteger)ib_len
                                         indirectBuffer:(sgpu + rec)];
@@ -2843,7 +2887,7 @@
                      }
                  }
                  rect_expanded_next = 0;
-@@ -1435,27 +2552,30 @@
+@@ -1435,27 +2596,35 @@
                          const char *e = getenv("WINMAC_MTL4_HOIST_DRAW_CLAMPS");
                          hoist_draws = (!e || strcmp(e, "0") != 0) ? 1 : 0;
                      }
@@ -2871,6 +2915,11 @@
 +                    uint64_t stream_handle = 0;
 +                    int stream_ok = simple_draws && !rt_trace;
 +                    int sources_ok = stream_ok && draw_sources;
++                    int runs_ok = stream_ok && (runs_mode || short_mode);
++                    NativeDrawRuns runs;
++                    native_draw_runs_init(&runs);
++                    int range_ok = runs_ok;
++                    NativeShortRange range = {0};
 +                    NativeDrawKeys sources;
 +                    sources.count = 0;
 +                    unsigned short_width = simple_draws ? 1u : 0u;
@@ -2888,7 +2937,7 @@
                                      in_first = 0;
                                      if (kk == K_END_PASS) { i += l; scan_end = i; continue; }
                                  } else if (kk == K_BARRIER) {
-@@ -1483,6 +2603,12 @@
+@@ -1483,6 +2652,22 @@
                                  if (w[i + 1] == 2) {
                                      if (!in_first) break;
                                  } else if (!clamped_at[k] && w[i + 5] && w[i + 2]) {
@@ -2896,12 +2945,22 @@
 +                                    stream_ok = stream_ok && simple_draws && native_stream_accept(&stream_handle, w + i + 1);
 +                                    sources_ok = sources_ok && simple_draws &&
 +                                        native_draw_collect(&sources, stream_handle, stream_ok, w + i + 1);
++                                    if (runs_ok) {
++                                        const uint64_t *cmd=w+i+1;
++                                        if (range_ok && ((range.handle && range.handle!=cmd[1]) || cmd[2]>UINT32_MAX)) {
++                                            range_ok=0;
++                                            if (n_jobs) runs_ok=native_draw_runs_seed(&runs,range.handle,range.low,
++                                                range.high,range.kind,n_jobs);
++                                        }
++                                        if (range_ok) runs_ok=range_ok=native_short_range_note(&range,cmd);
++                                        else if (runs_ok) runs_ok=native_draw_runs_short_note(&runs,cmd);
++                                    }
 +                                    short_width = native_short_draw_width(short_width, w + i + 1);
 +                                    no_counts &= native_short_uncounted(w + i + 1);
                                      n_jobs++;
                                  }
                                  k++;
-@@ -1492,9 +2618,67 @@
+@@ -1492,9 +2677,121 @@
                          }
                      }
                      if (n_jobs > 0) {
@@ -2925,7 +2984,37 @@
 +                        const int as_stream = draw_pack && stream_ok && native_stream_pso && n_jobs <= UINT32_MAX;
 +                        // Only specialize V22's packed fallback. Never split, sort, or
 +                        // change the groups competing for this command buffer's budget.
-+                        int as_sources = draw_pack && !stream_ok && sources_ok &&
++                        int as_runs = runs_mode && draw_pack && !stream_ok && runs_ok && native_stream_pso &&
++                            native_draw_runs_eligible(&runs,n_jobs,layout.descriptors,scratch_used);
++                        int as_short_runs = short_mode && !range_ok && runs_ok && uncounted &&
++                            short_width==1 && native_draw_runs_short_eligible(&runs,n_jobs,layout.descriptors,scratch_used);
++                        if (as_runs || as_short_runs) {
++                            for (uint32_t j=0; j<runs.count; ++j)
++                                runs.base[j]=native_cached_address(&clamp_cache.input,runs.key[j],
++                                    &batch.clamp_input,native_resolve_gpu);
++                            if (!native_draw_runs_prepare(&runs)) {
++                                run_unfit+=n_jobs;
++                                as_runs=as_short_runs=0;
++                            }
++                        }
++                        uint64_t short_base=0;
++                        __unsafe_unretained id<MTLComputePipelineState> ss_pipe=nil;
++                        if (as_short_runs) {
++                            short_base=runs.origin;
++                            ss_pipe=mtl4_short_stream_pipeline();
++                        } else if (short_mode && range_ok && uncounted && short_width==1 && n_jobs>=8) {
++                            short_base=native_cached_address(&clamp_cache.input,range.handle,
++                                &batch.clamp_input,native_resolve_gpu);
++                            if (native_short_stream_ok(&range,n_jobs,short_base,scratch_used,layout.descriptors))
++                                ss_pipe=mtl4_short_stream_pipeline();
++                        }
++                        if (compact && short_mode && !draw_pack && !ss_pipe) {
++                            if (!uncounted || short_width!=1) ss_other+=n_jobs;
++                            else if (n_jobs<8) ss_small+=n_jobs;
++                            else if (!range_ok) ss_diverse+=n_jobs;
++                            else ss_skipped+=n_jobs;
++                        }
++                        int as_sources = draw_pack && !as_runs && !stream_ok && sources_ok &&
 +                            sources.count >= 2 && native_table_pso && n_jobs <= UINT32_MAX;
 +                        if (as_sources) {
 +                            for (uint32_t j = 0; j < sources.count; ++j) {
@@ -2935,24 +3024,48 @@
 +                                sources.base[j] = base;
 +                            }
 +                        }
-+                        if (draw_pack && !stream_ok && !rt_trace) source_candidates += n_jobs;
-+                        const u64 bytes = as_stream && layout.descriptors ? native_stream_bytes(n_jobs) :
++                        if (draw_pack && !stream_ok && !as_runs && !rt_trace) source_candidates += n_jobs;
++                        const u64 bytes = (as_stream || as_runs) && layout.descriptors ? native_stream_bytes(n_jobs) :
++                            ss_pipe && layout.descriptors ? native_short_stream_bytes(n_jobs) :
 +                            as_sources && layout.descriptors ? native_draw_table_bytes(n_jobs) : n_jobs * job_size;
 +                        const u64 jobs_off = native_scratch_jobs(&layout, &scratch_used, bytes);
 +                        struct clamp_job *jobs = (struct clamp_job *)(mtl4_scratch_cpu(&scratch_view, scratch) + jobs_off);
 +                        uint32_t *codes = NULL;
 +                        uint64_t *source_words = NULL;
-+                        if (as_stream) {
++                        NativeShortCode *short_codes=NULL;
++                        if (as_stream || as_runs) {
 +                            NativeDrawStream *header = (NativeDrawStream *)jobs;
 +                            *header = (NativeDrawStream){
-+                                native_cached_address(&clamp_cache.input, stream_handle, &batch.clamp_input, native_resolve_gpu),
++                                as_runs ? runs.origin :
++                                    native_cached_address(&clamp_cache.input, stream_handle, &batch.clamp_input, native_resolve_gpu),
 +                                (uint32_t)scratch_used, (uint32_t)native_scratch_output(&layout, 1, 20)
 +                            };
 +                            codes = (uint32_t *)(header + 1);
 +                            draw_pack = native_stream_pso;
-+                            ++stream_batches;
-+                            stream_jobs += n_jobs;
-+                            stream_saved += n_jobs * sizeof(NativeDrawJob) - native_stream_bytes(n_jobs);
++                            if (as_runs) {
++                                if (!run_batches) fprintf(stderr,"winmac_metal: draw runs active jobs=%llu keys=%u longest=%u\n",
++                                    (unsigned long long)n_jobs,runs.count,runs.longest);
++                                ++run_batches;
++                                run_jobs+=n_jobs;
++                                run_saved+=n_jobs*sizeof(NativeDrawJob)-native_stream_bytes(n_jobs);
++                            } else {
++                                ++stream_batches;
++                                stream_jobs += n_jobs;
++                                stream_saved += n_jobs * sizeof(NativeDrawJob) - native_stream_bytes(n_jobs);
++                            }
++                        } else if (ss_pipe) {
++                            const uint32_t stride = layout.descriptors ? 20u : 32u;
++                            NativeShortStream *hdr=(NativeShortStream *)jobs;
++                            *hdr=(NativeShortStream){short_base,(uint32_t)scratch_used,stride};
++                            short_codes=(NativeShortCode *)(hdr+1);
++                            if (!ss_batches) fprintf(stderr,"winmac_metal: short stream active jobs=%llu stride=%u\n",
++                                (unsigned long long)n_jobs,stride);
++                            ++ss_batches;
++                            ss_jobs+=n_jobs;
++                            ss_saved+=n_jobs*sizeof(NativeShortJob)-native_short_stream_bytes(n_jobs);
++                            if (!simple_draws) ss_geometry+=n_jobs;
++                            if (as_short_runs) ss_rebased+=n_jobs;
++                            uncounted=ss_pipe;
 +                        } else if (as_sources) {
 +                            NativeDrawTable *table = (NativeDrawTable *)jobs;
 +                            *table = (NativeDrawTable){0};
@@ -2972,7 +3085,7 @@
                          u64 ji = 0;
                          for (u64 i = at + len, k = indirect_seen; i < scan_end && ji < n_jobs;) {
                              u64 h = w[i], l = (h >> 16) & 0xffff, kk = h & 0xffff;
-@@ -1502,14 +2686,26 @@
+@@ -1502,14 +2799,35 @@
                              if (kk == K_INDIRECT && l == 17) {
                                  const u64 *c = w + i + 1;
                                  if (c[0] != 2 && !clamped_at[k] && c[4] && c[1]) {
@@ -2987,9 +3100,18 @@
 -                                        .count_gpu = cntb ? (cntb.gpuAddress + c[6]) : 0,
 +                                    scratch_used += native_scratch_output(&layout, c[4], rec_bytes);
 +                                    NativeClampAddresses addr = {0};
-+                                    if (!codes && !source_words) addr = native_clamp_addresses(&clamp_cache, c,
++                                    if (!codes && !source_words && !short_codes) addr = native_clamp_addresses(&clamp_cache, c,
 +                                        compact ? &batch : NULL, native_resolve_gpu);
-+                                    if (as_stream) {
++                                    if (short_codes) {
++                                        NativeShortCode code=native_short_stream_code(c);
++                                        if (as_short_runs && !native_draw_runs_short_code(&runs,c,&code.offset)) {
++                                            ok=0; break;
++                                        }
++                                        short_codes[ji++]=code;
++                                    } else if (as_runs) {
++                                        if (!native_draw_runs_code(&runs,c,&codes[ji])) { ok=0; break; }
++                                        ++ji;
++                                    } else if (as_stream) {
 +                                        codes[ji++] = native_stream_code(c);
 +                                    } else if (as_sources) {
 +                                        if (!native_draw_table_code(&sources, c, &source_words[ji])) { ok = 0; break; }
@@ -3005,15 +3127,15 @@
                                          .out_off = (uint32_t)out_off,
                                          .kind = (uint32_t)c[0],
                                          .stride = (uint32_t)c[3],
-@@ -1525,6 +2721,7 @@
+@@ -1525,6 +2843,7 @@
                              }
                              i += l;
                          }
-+                        if (as_sources && (!ok || ji != n_jobs)) { ok = 0; break; }
++                        if ((as_sources || as_runs || short_codes) && (!ok || ji != n_jobs)) { ok = 0; break; }
                          M4_PREP_DISPATCH();
                          if (!ok) break;
                          if (compute_dirty) {
-@@ -1533,18 +2730,40 @@
+@@ -1533,18 +2852,40 @@
                                           visibilityOptions:MTL4VisibilityOptionDevice | alias_vis];
                              compute_dirty = 0;
                          }
@@ -3062,7 +3184,7 @@
                          if (n_rects_pass > 0) {
                              id<MTLComputePipelineState> ep = expand_rects_pipeline(0);
                              id<MTLComputePipelineState> rp = expand_rects_pipeline(1);
-@@ -1593,13 +2812,18 @@
+@@ -1593,13 +2934,18 @@
                                                  prm.elem_n[ei] = (uint32_t)((ew >> 40) & 0xffu);
                                              }
                                              [ce4 setComputePipelineState:ep];
@@ -3084,7 +3206,7 @@
                                          }
                                          gi += gl;
                                      }
-@@ -1609,7 +2833,7 @@
+@@ -1609,7 +2955,7 @@
                                                     beforeEncoderStages:MTLStageDispatch
                                                       visibilityOptions:MTL4VisibilityOptionDevice];
                                          [ce4 setComputePipelineState:rp];
@@ -3093,7 +3215,7 @@
                                          [at_c setAddress:M4_TLAB(&rw, sizeof(rw)) atIndex:1];
                                          [ce4 dispatchThreadgroups:MTLSizeMake(1, 1, 1)
                                              threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-@@ -1638,6 +2862,7 @@
+@@ -1638,6 +2984,7 @@
                  } else {
                      gt_cur = NULL;
                  }
@@ -3101,7 +3223,7 @@
                  r4 = [cb4 renderCommandEncoderWithDescriptor:rpd4];
                  if (!r4) { ok = 0; break; }
                  M4_RESET_R();
-@@ -1700,20 +2925,29 @@
+@@ -1700,20 +3047,29 @@
                      fg_pipe_rev_z = dc ? fg_pass_reverse_for_compare(dc.unsignedIntegerValue) : -1;
                  }
                  break;
@@ -3141,7 +3263,7 @@
                  for (u64 i = 0; i < o[0]; i++) {
                      const u64 *x = o + 1 + 3 * i;
                      cur_vps[i] = (MTLViewport){
-@@ -1728,6 +2962,7 @@
+@@ -1728,6 +3084,7 @@
              }
              case K_SCISSORS: {
                  if (len < 2 || !r4 || len != 2 + 2 * o[0] || o[0] > 16) { ok = 0; break; }
@@ -3149,7 +3271,7 @@
                  for (u64 i = 0; i < o[0]; i++) {
                      const u64 *x = o + 1 + 2 * i;
                      NSUInteger sx = (NSUInteger)(x[0] & 0xffffffff), sy = (NSUInteger)(x[0] >> 32);
-@@ -1762,10 +2997,16 @@
+@@ -1762,10 +3119,16 @@
                  u64 stage = o[0];
                  if (stage >= 4) { ok = 0; break; }
                  const void *bytes = (const void *)(uintptr_t)o[1];
@@ -3168,7 +3290,7 @@
                  id<MTL4ArgumentTable> tbl = (id<MTL4ArgumentTable>)mtl4_at_r[stage];
                  if (!at_r_bound[stage]) {
                      static const MTLRenderStages st_map[4] = {
-@@ -1776,16 +3017,26 @@
+@@ -1776,16 +3139,26 @@
                      at_r_bound[stage] = 1;
                  }
                  if (o[3] && cur_rh[stage][0] != o[3]) {
@@ -3199,7 +3321,7 @@
                      render_args[stage] = (struct bound_args){ tlab_ptr + (addr - tlab_gpu), o[2] };
                      cur_rtlab[stage] = 1;
                  } else {
-@@ -1798,10 +3049,17 @@
+@@ -1798,10 +3171,17 @@
                  for (u64 i = 0; i < o[0]; i++) {
                      const u64 *b = o + 1 + 4 * i;
                      if (b[0] >= 25) continue;
@@ -3219,7 +3341,7 @@
                      }
                      __unsafe_unretained id<MTLBuffer> vb = b[1] ? OBJ(b[1]) : nil;
                      [at_r0 setAddress:(vb ? (vb.gpuAddress + b[2]) : 0ull)
-@@ -1824,6 +3082,7 @@
+@@ -1824,6 +3204,7 @@
                         vertexCount:(NSUInteger)o[2]
                       instanceCount:(NSUInteger)o[3]
                        baseInstance:(NSUInteger)o[4]];
@@ -3227,7 +3349,7 @@
                  break;
              case K_DRAW_INDEXED: {
                  if (len != 9 || !r4) { ok = 0; break; }
-@@ -1834,19 +3093,25 @@
+@@ -1834,19 +3215,25 @@
                  if (cur_trail) cur_trail->draws++;
                  render_dirty = 1; r_draws++;
                  FP_COUNT(fp_rp); FP_ADD(fp_rp, o[5]);
@@ -3257,7 +3379,7 @@
                  }
                  break;
              }
-@@ -1863,6 +3128,7 @@
+@@ -1863,6 +3250,7 @@
                  [r4 drawMeshThreadgroups:MTLSizeMake((NSUInteger)o[0], (NSUInteger)o[1], (NSUInteger)o[2])
               threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
                 threadsPerMeshThreadgroup:MTLSizeMake((NSUInteger)o[3], (NSUInteger)o[4], (NSUInteger)o[5])];
@@ -3265,7 +3387,7 @@
                  break;
              case K_DRAW_GEOMETRY: {
                  if (len != 11 || !r4) { ok = 0; break; }
-@@ -1902,6 +3168,7 @@
+@@ -1902,6 +3290,7 @@
                  [r4 drawMeshThreadgroups:MTLSizeMake((NSUInteger)groups_x, (NSUInteger)o[3], 1)
               threadsPerObjectThreadgroup:MTLSizeMake(vertices, 1, 1)
                 threadsPerMeshThreadgroup:MTLSizeMake(prims, 1, 1)];
@@ -3273,7 +3395,7 @@
                  break;
              }
              case K_EXPAND_RECTS_INDIRECT: {
-@@ -1935,6 +3202,7 @@
+@@ -1935,6 +3324,7 @@
                  ra.resolveTexture = one;
                  ra.resolveSlice = (NSUInteger)o[4];
                  ra.resolveLevel = (NSUInteger)o[5];
@@ -3281,7 +3403,7 @@
                  id<MTL4RenderCommandEncoder> renc = [cb4 renderCommandEncoderWithDescriptor:rpd];
                  if (!renc) { ok = 0; break; }
                  [renc waitForFence:mtl4_fence beforeEncoderStages:M4_ALL_RENDER];
-@@ -1946,6 +3214,7 @@
+@@ -1946,6 +3336,7 @@
                  }
                  [renc updateFence:mtl4_fence afterEncoderStages:M4_ALL_RENDER];
                  [renc endEncoding];
@@ -3289,7 +3411,7 @@
                  mtl4_rfence_armed = 0;
                  mtl4_last_was_render = 0;
                  break;
-@@ -1974,6 +3243,7 @@
+@@ -1974,6 +3365,7 @@
                      else ra.slice = (NSUInteger)(o[1] + cs);
                      ra.loadAction = MTLLoadActionLoad;
                      ra.storeAction = MTLStoreActionStore;
@@ -3297,7 +3419,7 @@
                      id<MTL4RenderCommandEncoder> renc = [cb4 renderCommandEncoderWithDescriptor:rpd];
                      if (!renc) { ok = 0; break; }
                      [renc waitForFence:mtl4_fence beforeEncoderStages:M4_ALL_RENDER];
-@@ -1990,6 +3260,7 @@
+@@ -1990,6 +3382,7 @@
                      [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                      [renc updateFence:mtl4_fence afterEncoderStages:M4_ALL_RENDER];
                      [renc endEncoding];
@@ -3305,7 +3427,7 @@
                      mtl4_rfence_armed = 0;
                      mtl4_last_was_render = 0;
                  }
-@@ -1999,8 +3270,49 @@
+@@ -1999,8 +3392,49 @@
                  if (len != 6 || !o[1] || !o[2] || !o[3] || !o[4]) { ok = 0; break; }
                  u64 mode = o[0], sw = o[3], sh = o[4];
                  __unsafe_unretained id<MTLTexture> sv = OBJ(o[1]), dv = OBJ(o[2]);
@@ -3356,7 +3478,7 @@
                      if (!sp) break;
                      M4_PREP_DISPATCH();
                      if (!ok) break;
-@@ -2012,8 +3324,26 @@
+@@ -2012,8 +3446,26 @@
                      M4_RESET_C();
                      [at_c setTexture:sv.gpuResourceID atIndex:0];
                      [at_c setTexture:dv.gpuResourceID atIndex:1];
@@ -3385,7 +3507,7 @@
                      [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
                                   visibilityOptions:MTL4VisibilityOptionDevice];
                      ce4_stages_dirty |= MTLStageDispatch;
-@@ -2027,6 +3357,90 @@
+@@ -2027,6 +3479,90 @@
                      MTLBlitOption bopt = MTLBlitOptionNone;
                      if (dfmt == MTLPixelFormatDepth32Float_Stencil8) {
                          bopt = (mode == 4) ? MTLBlitOptionStencilFromDepthStencil : MTLBlitOptionDepthFromDepthStencil;
@@ -3476,7 +3598,7 @@
                      }
                      if (mode == 0 && dfmt != MTLPixelFormatDepth16Unorm) {
                          id<MTLComputePipelineState> sp = sync_depth_pipeline(0);
-@@ -2165,9 +3579,11 @@
+@@ -2165,9 +3701,11 @@
              case K_CLEAR_UAV: {
                  if (profile_cpu) atomic_fetch_add(&cmd_clearuav, 1);
                  if (len != 8) { ok = 0; break; }
@@ -3489,7 +3611,7 @@
                  if (!cp || !o[1]) break;
                  struct clear_uav_args ca = {
                      { (uint32_t)o[5], (uint32_t)(o[5] >> 32), (uint32_t)o[6], (uint32_t)(o[6] >> 32) },
-@@ -2183,9 +3599,14 @@
+@@ -2183,9 +3721,14 @@
                          [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
                                       visibilityOptions:MTL4VisibilityOptionDevice];
                      }
@@ -3505,7 +3627,7 @@
                      [at_c setAddress:M4_TLAB(&ca, sizeof(ca)) atIndex:1];
                      [ce4 dispatchThreadgroups:MTLSizeMake((NSUInteger)((ca.w + 63) / 64), 1, 1)
                          threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-@@ -2207,8 +3628,17 @@
+@@ -2207,8 +3750,17 @@
                      M4_RESET_C();
                      [at_c setTexture:((id<MTLTexture>)OBJ(o[1])).gpuResourceID atIndex:0];
                      [at_c setAddress:M4_TLAB(&ca, sizeof(ca)) atIndex:0];
@@ -3525,7 +3647,7 @@
                      ce4_stages_dirty |= MTLStageDispatch;
                      compute_dirty = 1;
                  }
-@@ -2224,10 +3654,11 @@
+@@ -2224,10 +3776,11 @@
                  }
                  u64 rt_at = rt_scratch_used;
                  rt_scratch_used += rt_need;
@@ -3539,7 +3661,7 @@
                  int acc_haz = acc_has_tlas;
                  if (!acc_haz) {
                      for (int i = 0; i < acc_n; i++) {
-@@ -2269,10 +3700,11 @@
+@@ -2269,10 +3822,11 @@
                  }
                  u64 rt_at = rt_scratch_used;
                  rt_scratch_used += rt_need;
@@ -3553,7 +3675,7 @@
                  // TLAS reads previously built BLASes; barrier after BLAS builds/copies or overlapping TLAS destination/scratch.
                  int top_haz = acc_has_blas;
                  if (!top_haz) {
-@@ -2430,21 +3862,23 @@
+@@ -2430,21 +3984,23 @@
              case K_RT_DECODE: {
  #ifdef WINMAC_HAVE_RT_DIAG
                  if (len != 10 || o[0] > 4 || !o[1] || !o[3]) { ok = 0; break; }
@@ -3586,7 +3708,7 @@
                  u64 dlimit = (o[8] && o[1] == o[8]) ? 0 : (dsrc.length - dat) / 4;
                  if (!dlimit) {
                      u64 rk = atomic_fetch_add(&rt_emptied, 1);
-@@ -2455,12 +3889,67 @@
+@@ -2455,12 +4011,67 @@
                      (uint32_t)o[5], (uint32_t)o[6], (uint32_t)(o[2] & 15),
                      (uint32_t)(dlimit > 0x3fffffffull ? 0x3fffffffull : dlimit), (uint32_t)o[7]
                  };
@@ -3654,7 +3776,7 @@
                  if (!independent) {
                      if (compute_dirty) {
                          [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
-@@ -2469,14 +3958,29 @@
+@@ -2469,14 +4080,29 @@
                      [ce4 setComputePipelineState:dp];
                      M4_RESET_C();
                  }
@@ -3689,7 +3811,7 @@
                  ce4_stages_dirty |= MTLStageDispatch;
                  compute_dirty = 1;
                  break;
-@@ -2484,11 +3988,15 @@
+@@ -2484,11 +4110,15 @@
              case K_RT_POSITIONS: {
                  if (len != 7 + RT_GEOMETRY_WORDS || !o[0]) { ok = 0; break; }
                  const u64 *g = o + 6;
@@ -3708,7 +3830,7 @@
                      || g[1] >= pvb.length || (pib && g[5] >= pib.length)) { ok = 0; break; }
                  int pgone = o[5] && (g[0] == o[5] || (pib && g[4] == o[5]));
                  u64 pvat = g[1] & ~15ull, piat = g[5] & ~15ull;
-@@ -2504,31 +4012,133 @@
+@@ -2504,31 +4134,161 @@
                  M4_PREP_DISPATCH();
                  if (!ok) break;
                  M4_GT_OWNED(GT_POSITIONS);
@@ -3736,30 +3858,58 @@
 +                            // first later single dispatch to bind all its inputs.
 +                            memset(rt_slots, 0, 3*sizeof(*rt_slots));
 +                        }
-+                        if (!reuse || last_fast_position != 3) {
-+                            [ce4 setComputePipelineState:tp];
++                        // All source bounds, output disjointness and TLAB space have
++                        // already been checked by native_position_plan and its caller.
++                        NativePositionGrid grid = {plan.groups, native_position_width};
++                        if (compact) {
++                            pos_full+=plan.full;
++                            pos_all+=plan.groups;
++                            pos_tails+=plan.groups-plan.full;
++                            pos_mixed+=plan.full && plan.full<plan.groups;
++                            pos_ideal+=plan.segments*32u;
++                        }
++                        if (native_position_fit_on && grid.width == NativePosQuadWidth) {
++                            if (native_position_fit_on == 4 && native_position_packed_pipeline)
++                                grid=native_position_select(tiles,plan);
++                            else if (native_position_fit_on == 3 && native_position_packed_pipeline)
++                                grid=native_position_pack(tiles,plan.groups);
++                            else if (native_position_fit_on == 2)
++                                grid=native_position_fit(tiles,plan.groups,tlab_cap-tlab_used);
++                            else grid=native_position_trim(tiles,plan.groups);
++                        }
++                        const int combined = grid.groups<plan.groups;
++                        const int route = combined ? 4 : 3;
++                        if (!reuse || last_fast_position != route) {
++                            [ce4 setComputePipelineState:combined ? native_position_packed_pipeline : tp];
 +                            M4_RESET_C();
 +                        }
-+                        last_fast_position = 3;
++                        last_fast_position=route;
 +                        mtl4_rt_bind(at_c, rt_slots, rt_stats, reuse, 3, ppool, 0);
-+                        NativePositionGrid grid = {plan.groups, native_position_width};
-+                        if (native_position_fit_on && grid.width == NativePosQuadWidth)
-+                            grid = native_position_fit_on == 2
-+                                ? native_position_fit(tiles, plan.groups, tlab_cap - tlab_used)
-+                                : native_position_trim(tiles, plan.groups);
 +                        if (compact) {
 +                            const unsigned z=grid.width;
 +                            pos_groups+=grid.groups;
 +                            pos_bins[z<=32?0:z<=64?1:z<=128?2:z<=256?3:z<384?4:5]+=grid.groups;
++                            if (combined) {
++                                if (!packed_runs) fprintf(stderr,"winmac_metal: position pack active tiles=%u groups=%u width=%u\n",
++                                    plan.groups,grid.groups,grid.width);
++                                ++packed_runs;
++                                packed_tiles+=plan.groups;
++                                packed_groups+=grid.groups;
++                                // Additional savings over the V23 trim, not the full-width base.
++                                packed_saved+=(plan.groups-grid.groups)*grid.width;
++                            }
++                            if (grid.width < native_position_width) {
++                                if (!fitted_runs) fprintf(stderr,"winmac_metal: position fit active width=%u\n",grid.width);
++                                ++fitted_runs;
++                                const unsigned baseline=combined ? plan.groups : grid.groups;
++                                fitted_saved+=plan.groups*native_position_width-baseline*grid.width;
++                                fitted_extra+=baseline-plan.groups;
++                            }
 +                        }
-+                        if (compact && grid.width < native_position_width) {
-+                            if (!fitted_runs)
-+                                fprintf(stderr, "winmac_metal: position fit active width=%u\n", grid.width);
-+                            ++fitted_runs;
-+                            fitted_saved += plan.groups*native_position_width - grid.groups*grid.width;
-+                            fitted_extra += grid.groups-plan.groups;
-+                        }
-+                        [at_c setAddress:M4_TLAB(tiles, grid.groups*sizeof(*tiles)) atIndex:4];
++                        // Packed leaders can reference every follower, even though
++                        // there are fewer threadgroups. Never truncate the upload.
++                        const unsigned uploaded = combined ? plan.groups : grid.groups;
++                        [at_c setAddress:M4_TLAB(tiles, uploaded*sizeof(*tiles)) atIndex:4];
 +                        mtl4_rt_bind(at_c, rt_slots, rt_stats, reuse, 5, diag, 0);
 +                        [ce4 dispatchThreadgroups:MTLSizeMake(grid.groups, 1, 1)
 +                            threadsPerThreadgroup:MTLSizeMake(grid.width, 1, 1)];
@@ -3849,7 +3999,7 @@
                  ce4_stages_dirty |= MTLStageDispatch;
                  compute_dirty = 1;
                  break;
-@@ -2647,6 +4257,37 @@
+@@ -2647,6 +4407,43 @@
                  float mvx = as_float(o[10] & 0xffffffffull), mvy = as_float(o[10] >> 32);
                  float pre_exp = as_float(o[11] & 0xffffffffull), sharpness = as_float(o[11] >> 32);
                  u64 uflags = o[12];
@@ -3863,6 +4013,12 @@
 +                }
 +                if (compact && batch.dispatches++ % 120 == 0) {
 +                    native_batch_report(&batch);
++                    fprintf(stderr,"winmac_metal: position pack runs=%llu tiles=%llu groups=%llu saved=%llu input_tiles=%llu full=%llu tails=%llu mixed=%llu ideal_quad_lanes=%llu\n",
++                        packed_runs,packed_tiles,packed_groups,packed_saved,pos_all,pos_full,pos_tails,pos_mixed,pos_ideal);
++                    fprintf(stderr,"winmac_metal: draw runs batches=%llu jobs=%llu saved=%llu unfit=%llu\n",
++                        run_batches,run_jobs,run_saved,run_unfit);
++                    fprintf(stderr,"winmac_metal: short stream batches=%llu jobs=%llu saved=%llu rebased=%llu nonsimple=%llu small=%llu diverse=%llu other=%llu skipped=%llu\n",
++                        ss_batches,ss_jobs,ss_saved,ss_rebased,ss_geometry,ss_small,ss_diverse,ss_other,ss_skipped);
 +                    fprintf(stderr, "winmac_metal: mixed draw candidate_batches=%llu jobs=%llu single=%llu peak=%llu longest=%llu"
 +                        " short=%llu generic=%llu ineligible=%llu pso_fallback=%llu slots_saved=%llu\n",
 +                        mix_candidates,mix_jobs,mix_one,mix_peak,mix_longest,mix_short,mix_generic,mix_ineligible,mix_no_ps,mix_saved);
@@ -3887,7 +4043,7 @@
                  float cam_near = as_float(o[13] & 0xffffffffull), cam_far = as_float(o[13] >> 32);
                  float cam_fov = as_float(o[14] & 0xffffffffull), cam_dt = as_float(o[14] >> 32);
                  int umode = (int)((uflags >> 18) & 3ull);
-@@ -2778,8 +4419,8 @@
+@@ -2778,8 +4575,8 @@
                                          M4_RESET_C();
                                          [at_c setTexture:color_view.gpuResourceID atIndex:0];
                                          [at_c setTexture:clamp_color.gpuResourceID atIndex:1];
@@ -3898,7 +4054,7 @@
                                          ce4_stages_dirty |= MTLStageDispatch;
                                          compute_dirty = 1;
                                          [cb_retain addObject:clamp_color];
-@@ -2822,7 +4463,9 @@
+@@ -2822,7 +4619,9 @@
                                  gt_cur->kind = 0; gt_cur->calls = 1;
                                  gt_cur->pipe = GT_MFX_TEMPORAL; gt_cur->pipes = 1; gt_cur->last_pipe = GT_MFX_TEMPORAL;
                              }
@@ -3908,7 +4064,7 @@
                              if (gt4_heap && gt_cur) {
                                  [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n + 1)];
                                  gt_n++; gt_cur = NULL;
-@@ -2930,8 +4573,8 @@
+@@ -2930,8 +4729,8 @@
                                              M4_RESET_C();
                                              [at_c setTexture:color_view.gpuResourceID atIndex:0];
                                              [at_c setTexture:clamp_color.gpuResourceID atIndex:1];
@@ -3919,7 +4075,7 @@
                                              ce4_stages_dirty |= MTLStageDispatch;
                                              compute_dirty = 1;
                                              [cb_retain addObject:clamp_color];
-@@ -2964,7 +4607,9 @@
+@@ -2964,7 +4763,9 @@
                                      gt_cur->kind = 0; gt_cur->calls = 1;
                                      gt_cur->pipe = GT_MFX_TEMPORAL; gt_cur->pipes = 1; gt_cur->last_pipe = GT_MFX_TEMPORAL;
                                  }
@@ -3929,7 +4085,7 @@
                                  ts4.colorTexture = nil; ts4.depthTexture = nil;
                                  ts4.motionTexture = nil; ts4.outputTexture = nil;
                                  ts4.exposureTexture = nil; ts4.reactiveMaskTexture = nil;
-@@ -2978,7 +4623,25 @@
+@@ -2978,7 +4779,25 @@
                                  // `WINMAC_METALFX_CALM` (mfx-calm.h): what blinks is held, then the rest goes on as before.
                                  static u64 upscaled4, calmed4;
                                  upscaled4++;
@@ -3956,7 +4112,7 @@
                                      && (motion_tex.usage & MTLTextureUsageShaderRead) != 0 ? mfx_calm_amount() : 0.0f;
                                  float rim = calm > 0.0f ? mfx_rim_amount() : 0.0f;
                                  int packs = dst_rgb9e5 && use_sharp <= 0.001f && rim <= 0.0f;
-@@ -3009,18 +4672,37 @@
+@@ -3009,18 +4828,37 @@
                                          if (rim > 0.0f) rim_tex = ct.rim;
                                      }
                                  }
@@ -3996,7 +4152,7 @@
                                          [at_c setAddress:M4_TLAB(&fa, sizeof(fa)) atIndex:0];
                                          [ce4 dispatchThreadgroups:MTLSizeMake((out_w + 7) / 8, (out_h + 7) / 8, 1)
                                              threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-@@ -3120,8 +4802,8 @@
+@@ -3120,8 +4958,8 @@
                                          M4_RESET_C();
                                          [at_c setTexture:color_view.gpuResourceID atIndex:0];
                                          [at_c setTexture:clamp_color.gpuResourceID atIndex:1];
@@ -4007,7 +4163,7 @@
                                          ce4_stages_dirty |= MTLStageDispatch;
                                          compute_dirty = 1;
                                          [cb_retain addObject:clamp_color];
-@@ -3331,7 +5013,9 @@
+@@ -3331,7 +5169,9 @@
                                      gt_cur->kind = 0; gt_cur->calls = 1;
                                      gt_cur->pipe = GT_MFX_SPATIAL; gt_cur->pipes = 1; gt_cur->last_pipe = GT_MFX_SPATIAL;
                                  }
@@ -4017,7 +4173,7 @@
                                  ss4.colorTexture = nil; ss4.outputTexture = nil;
                                  if (gt4_heap && gt_cur) {
                                      [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n + 1)];
-@@ -3495,6 +5179,7 @@
+@@ -3495,6 +5335,7 @@
                  if (event) [q4 signalEvent:event value:err_serial];
              }
              if (gt4_heap) mtl4_gt_release(gt4_heap);
@@ -4025,7 +4181,7 @@
              if (unres_list) { for (id<MTLAllocation> al in unres_list) unresident(al); }
              if (cb_open) dispatch_semaphore_signal(mtl4_sem[slot]);
              a->bad = at;
-@@ -3517,7 +5202,10 @@
+@@ -3517,7 +5358,10 @@
          [cb4 endCommandBuffer];
          u64 serial = ++last_serial;
          atomic_store_explicit(&mtl4_last_serial_pub, serial, memory_order_release);
@@ -4037,7 +4193,7 @@
          if (rt_used_slot >= 0) m4_rt_serial[rt_used_slot] = serial;
  
          dispatch_semaphore_t done_sem = mtl4_sem[slot];
-@@ -3555,6 +5243,7 @@
+@@ -3555,6 +5399,7 @@
              (void)cb_retain;
              mtl4_comp_mark(serial);
              dispatch_semaphore_signal(done_sem);
@@ -4045,7 +4201,7 @@
          }];
  
          atomic_fetch_add(&cb_inflight, 1);
-@@ -3564,6 +5253,10 @@
+@@ -3564,6 +5409,10 @@
          if (stamped_mark) mtl4_mark_expected = serial;
          mtl4_last_on_m3 = 0;
  
@@ -4056,7 +4212,7 @@
          a->serial = serial;
          a->ok = 1;
          pthread_mutex_unlock(&submit_lock);
-@@ -3571,11 +5264,14 @@
+@@ -3571,11 +5420,14 @@
      }
  
  #undef M4_TLAB
@@ -5248,6 +5404,182 @@
 +}
 +#endif
 --- /dev/null
++++ b/tools/metal/bridge/native-draw-runs.h
+@@ -0,0 +1,173 @@
++#pragma once
++#include <stdint.h>
++
++// Several MTLBuffers can fit in a single 32-bit *relative* address range.
++// Collect aligned offsets on the original CPU pass, resolving one immutable
++// gpuAddress per distinct handle only after the batch has qualified. Even
++// handles wrapping the same pages retain their own GPU addresses.
++//
++// Packed draws use the existing DRAW_STREAM kernel. Single-record short
++// draws retain their own kernel and independent per-job budget operation.
++// The shared origin is an integer. The kernel adds the offset in ulong before
++// converting to a pointer, so no pointer arithmetic crosses resource bounds.
++enum { NativeDrawRunKeys = 32 };
++typedef struct {
++    uint64_t key[NativeDrawRunKeys], base[NativeDrawRunKeys];
++    uint64_t low[NativeDrawRunKeys], high[NativeDrawRunKeys];
++    uint64_t origin, span, occupied;
++    uint32_t count, last, jobs, current, longest, transitions, max_kind;
++    uint8_t slots[64];
++} NativeDrawRuns;
++
++static inline void native_draw_runs_init(NativeDrawRuns *p)
++{
++    // Never clear an entire dictionary for an empty or single-source pass.
++    p->count = p->last = p->jobs = p->current = p->longest = p->transitions = 0;
++    p->max_kind = 0;
++    p->origin = p->span = p->occupied = 0;
++}
++
++// Repeat hits need one handle comparison. On a transition use a half-full
++// table with full-key equality, including handles sharing the same low bits.
++static inline uint32_t native_draw_runs_find(const NativeDrawRuns *p, uint64_t key, uint32_t *slot)
++{
++    if (p->count && p->key[p->last] == key) return p->last;
++    uint32_t i = (uint32_t)((key * UINT64_C(0x9e3779b97f4a7c15)) >> 58);
++    while (p->occupied & (UINT64_C(1) << i)) {
++        const uint32_t j = p->slots[i];
++        if (p->key[j] == key) return j;
++        i = (i + 1u) & 63u;
++    }
++    if (slot) *slot = i;
++    return p->count;
++}
++
++// The caller stops on the first failure. Never inspect argument buffers.
++// Offset extrema are per handle, not a conservative window over whole buffers.
++static inline int native_draw_runs_short_note(NativeDrawRuns *p, const uint64_t *op)
++{
++    if (op[0] == 2 || op[0] > 5 || (op[0] >= 4 && op[8] > 4095) ||
++        !op[1] || (op[2] & 3u) || op[4] != 1 || op[5] ||
++        p->jobs == UINT32_MAX) return 0;
++    uint32_t slot = 0;
++    const uint32_t j = native_draw_runs_find(p, op[1], &slot);
++    if (j == p->count) {
++        if (j == NativeDrawRunKeys) return 0;
++        p->slots[slot] = (uint8_t)j;
++        p->occupied |= UINT64_C(1) << slot;
++        p->key[j] = op[1];
++        p->low[j] = p->high[j] = op[2];
++        ++p->count;
++    } else {
++        if (op[2] < p->low[j]) p->low[j] = op[2];
++        if (op[2] > p->high[j]) p->high[j] = op[2];
++    }
++    if (j != p->last) {
++        ++p->transitions;
++        p->last = j;
++        p->current = 0;
++    }
++    if (op[0] > p->max_kind) p->max_kind = (uint32_t)op[0];
++    ++p->jobs;
++    if (++p->current > p->longest) p->longest = p->current;
++    return 1;
++}
++
++static inline int native_draw_runs_note(NativeDrawRuns *p, const uint64_t *op)
++{
++    return op[0] <= 1 && native_draw_runs_short_note(p, op);
++}
++
++static inline int native_draw_runs_eligible(const NativeDrawRuns *p, uint64_t n,
++                                            uint64_t descriptors, uint64_t used)
++{
++    // Keep short and single-source jobs on their existing routes. Demand
++    // evidence of a contiguous run before looking up any GPU address.
++    if (n < 64 || n != p->jobs || p->count < 2 || p->max_kind > 1 || p->longest < 8 ||
++        used < 16 || used > UINT32_MAX || (used & (descriptors ? 3u : 15u))) return 0;
++    // Interleaved scratch still reserves 16*n bytes before 32*n outputs.
++    if (!descriptors) return n <= (UINT32_MAX - used) / 48u;
++    // Separate scratch retains 20-byte outputs. Require room for the whole
++    // fixed 16-byte stream header and a padded four-byte code per lane.
++    const uint64_t bytes = 16u + ((4u * n + 15u) & ~UINT64_C(15));
++    return !(descriptors & 15u) && descriptors <= UINT32_MAX && descriptors >= used &&
++           n <= (descriptors - used) / 20u && bytes <= UINT32_MAX - descriptors;
++}
++
++static inline int native_draw_runs_short_eligible(const NativeDrawRuns *p, uint64_t n,
++                                                  uint64_t descriptors, uint64_t used)
++{
++    if (n < 8 || n != p->jobs || p->count < 2 || used < 16 || used > UINT32_MAX ||
++        (used & (descriptors ? 3u : 15u))) return 0;
++    // Short jobs use the previous 48*n reservation in interleaved scratch,
++    // preserving all 32-byte output offsets, including geometry arguments.
++    if (!descriptors) return n <= (UINT32_MAX - used) / 80u;
++    // Only ordinary and mesh draws may use the 20-byte output layout.
++    const uint64_t bytes = 16u + ((8u * n + 15u) & ~UINT64_C(15));
++    return p->max_kind < 4 && !(descriptors & 15u) && descriptors <= UINT32_MAX &&
++           descriptors >= used && n <= (descriptors - used) / 20u &&
++           bytes <= UINT32_MAX - descriptors;
++}
++
++// Called after the CPU resolves base[0..count) for an eligible batch and
++// before allocating scratch. Check the last byte of a 20-byte indexed draw,
++// even if the highest entry happens to be a non-indexed 16-byte draw.
++static inline int native_draw_runs_prepare(NativeDrawRuns *p)
++{
++    uint64_t first = UINT64_MAX, last = 0;
++    p->origin = p->span = 0;
++    if (p->count < 2) return 0;
++    for (uint32_t j = 0; j < p->count; ++j) {
++        const uint64_t base = p->base[j];
++        if (!base || (base & 3u) || base > UINT64_MAX - 19u ||
++            p->high[j] > UINT64_MAX - 19u - base) return 0;
++        const uint64_t lo = base + p->low[j], hi = base + p->high[j];
++        if (lo < first) first = lo;
++        if (hi > last) last = hi;
++    }
++    p->span = last - first;
++    if (p->span > UINT32_MAX - 3u) return 0;
++    p->origin = first;
++    p->last = 0;
++    return 1;
++}
++
++// Replay exactly the same immutable K_INDIRECT operands in producer order.
++// Short records keep their kind and vertex count in a separate metadata word.
++static inline int native_draw_runs_short_code(NativeDrawRuns *p, const uint64_t *op, uint32_t *offset)
++{
++    const uint32_t j = native_draw_runs_find(p, op[1], 0);
++    if (j == p->count || !p->origin || op[2] < p->low[j] || op[2] > p->high[j] ||
++        (op[2] & 3u)) return 0;
++    p->last = j;
++    *offset = (uint32_t)(p->base[j] + op[2] - p->origin);
++    return 1;
++}
++
++// Packed records use bit 0 for the original indexed flag.
++static inline int native_draw_runs_code(NativeDrawRuns *p, const uint64_t *op, uint32_t *code)
++{
++    if (op[0] > 1 || !native_draw_runs_short_code(p, op, code)) return 0;
++    *code |= (uint32_t)op[0];
++    return 1;
++}
++
++// Promote the previously checked single-source prefix without rescanning.
++// Every admitted prefix is homogeneous in handle, not necessarily draw kind.
++static inline int native_draw_runs_seed(NativeDrawRuns *p, uint64_t handle, uint32_t low,
++                                       uint32_t high, uint32_t kind, uint64_t jobs)
++{
++    if (!handle || !jobs || jobs >= UINT32_MAX || low > high || ((low|high)&3u) ||
++        kind>5 || kind==2 || p->count || p->jobs) return 0;
++    uint32_t slot=0;
++    native_draw_runs_find(p,handle,&slot);
++    p->slots[slot]=0;
++    p->occupied=UINT64_C(1)<<slot;
++    p->key[0]=handle;
++    p->low[0]=low;
++    p->high[0]=high;
++    p->max_kind=kind;
++    p->count=1;
++    p->jobs=p->current=p->longest=(uint32_t)jobs;
++    return 1;
++}
+--- /dev/null
 +++ b/tools/metal/bridge/native-index-tiles.h
 @@ -0,0 +1,174 @@
 +#ifndef NATIVE_INDEX_TILES_H
@@ -5426,7 +5758,7 @@
 +#endif
 --- /dev/null
 +++ b/tools/metal/bridge/native-position-tiles.h
-@@ -0,0 +1,287 @@
+@@ -0,0 +1,422 @@
 +#pragma once
 +#include "native-decode.h"
 +#include "native-index-tiles.h"
@@ -5444,7 +5776,7 @@
 +
 +typedef struct {
 +    uint64_t lo, hi;
-+    unsigned jobs, groups;
++    unsigned jobs, groups, full, segments;
 +} NativePositionPlan;
 +
 +static inline uint32_t native_position_limit(NativeIndexSource s, uint64_t offset)
@@ -5484,6 +5816,10 @@
 +        if (!p.jobs) p.lo = lo;
 +        p.hi = hi;
 +        ++p.jobs;
++        // 512 triangles occupy exactly twelve 32-lane segments. Only the last
++        // block of each geometry needs rounding. Use the command once here.
++        p.full += (unsigned)g[7] / NativePosWidth;
++        p.segments += ((unsigned)g[7] * 3u + 127u) >> 7;
 +        for (uint64_t t = 0; t < g[7]; t += NativePosWidth) {
 +            uint64_t left = g[7] - t;
 +            tiles[p.groups++] = (NativePositionTile){
@@ -5590,11 +5926,108 @@
 +    return g;
 +}
 +
++// Repack only the disjoint tiles admitted by native_position_plan. Each tile
++// stays intact and occupies ceil(3*count/128) whole 32-lane segments. Group
++// width is still V23's maximum. The first grid.groups descriptors are group
++// heads. All other descriptors are addressed in reverse order from the end
++// of the SAME array. Always upload the original descriptor count.
++//
++// Head layout bits 0..1 retain the vertex/index formats. Bit 16+s marks the
++// start of a follower at segment s. Bits 8..15 are its one-past-end index
++// before subtracting the number of follower starts through this segment.
++// Thus a full head needs neither a second descriptor nor a search.
++_Static_assert(NativePosCapacity <= 255 && NativePosQuadWidth == 12*32,
++               "packed position head encoding");
++static inline NativePositionGrid native_position_pack_impl(NativePositionTile *tiles,
++    unsigned groups, int selective)
++{
++    NativePositionGrid g = {groups, NativePosQuadWidth};
++    if (!tiles || groups < 2 || groups > NativePosCapacity) return g;
++    uint8_t bucket[13] = {0}, next[NativePosCapacity], order[NativePosCapacity];
++    unsigned sizes = 0, small = 13, second = 13;
++    for (unsigned i = groups; i; --i) {
++        unsigned n = tiles[i-1].count;
++        if (!n || n > NativePosWidth || tiles[i-1].layout > 3u) return g;
++        unsigned s = (3u*n + 127u) >> 7;
++        if (s < small) { second = small; small = s; }
++        else if (s < second) second = s;
++        next[i-1] = bucket[s];
++        bucket[s] = (uint8_t)i;
++        sizes |= 1u << s;
++    }
++    const unsigned peak = 31u - __builtin_clz(sizes);
++    g.width = 32u * peak;
++    if (small + second > peak) return g;
++
++    // Largest remaining tile that fits, FIFO within each size. Each pass
++    // consumes one complete tile. At most 12 buckets and 128 total tiles.
++    unsigned heads = 0, end = groups;
++    while (sizes) {
++        unsigned room = peak, starts = 0, base = end;
++        unsigned fits = sizes;
++        do {
++            unsigned s = 31u - __builtin_clz(fits);
++            unsigned id = bucket[s] - 1u;
++            bucket[s] = next[id];
++            if (!bucket[s]) sizes &= ~(1u << s);
++            if (room == peak) order[heads++] = (uint8_t)id;
++            else {
++                starts |= 1u << (peak - room);
++                order[--end] = (uint8_t)id;
++            }
++            room -= s;
++            fits = sizes & ((2u << room) - 1u);
++        } while (fits);
++        if (starts) tiles[order[heads-1]].layout |= (starts << 16) | (base << 8);
++    }
++
++    // Do not lower parallelism too far or pay for routing to save only a
++    // handful of groups. Before permutation only leader metadata changed.
++    if (selective && (heads < 40 || 5u*heads > 4u*groups)) {
++        for (unsigned i=0;i<heads;++i) tiles[order[i]].layout &= 3u;
++        return g;
++    }
++
++    // Permute in place, retiring each visited destination. No extra tile
++    // storage in the encoder or TLAB and no changes to the source intervals.
++    for (unsigned i = 0; i < groups; ++i) {
++        if (order[i] == i) continue;
++        NativePositionTile first = tiles[i];
++        unsigned dst = i;
++        while (order[dst] != i) {
++            unsigned src = order[dst];
++            tiles[dst] = tiles[src];
++            order[dst] = (uint8_t)dst;
++            dst = src;
++        }
++        tiles[dst] = first;
++        order[dst] = (uint8_t)dst;
++    }
++    g.groups = heads;
++    return g;
++}
++
++static inline NativePositionGrid native_position_pack(NativePositionTile *tiles, unsigned groups)
++{
++    return native_position_pack_impl(tiles,groups,0);
++}
++
++// Skip sorting if the sum of the rounded SIMD lengths already rules out
++// a fifth of the launch. The full and tail counts are ordinary CPU metadata.
++static inline NativePositionGrid native_position_select(NativePositionTile *tiles, NativePositionPlan p)
++{
++    if (!p.full) return native_position_trim(tiles,p.groups);
++    if (p.groups < 50 || p.groups-p.full < 2 || p.segments*5u > p.groups*12u*4u)
++        return (NativePositionGrid){p.groups,NativePosQuadWidth};
++    return native_position_pack_impl(tiles,p.groups,1);
++}
++
 +#ifdef __OBJC__
 +// The mode is fixed by the same dispatch_once that publishes the pipeline.
 +// The submission thread consults the width only after acquiring a valid PSO.
 +static unsigned native_position_width = NativePosWidth;
 +static int native_position_fit_on;
++static id<MTLComputePipelineState> native_position_packed_pipeline;
 +static id<MTLComputePipelineState> native_position_pipeline(id<MTLDevice> gpu)
 +{
 +    static dispatch_once_t once;
@@ -5608,7 +6041,7 @@
 +                @"#include <metal_stdlib>\n"
 +                @"using namespace metal;\n"
 +                @"\n"
-+                @"// One descriptor, no cross-lane exchange. Each thread expands four\n"
++                @"// One descriptor per SIMD, no cross-lane exchange. Each thread expands four\n"
 +                @"// consecutive corners. Packed vectors require only scalar alignment.\n"
 +                @"struct Tile { ulong vb, ib; uint dst, last, count, layout; };\n"
 +                @"inline uint3 quad_xyz(const device uint *v, uint stride, uint i) {\n"
@@ -5617,10 +6050,24 @@
 +                @"inline uint quad_bad(uint3 p) {\n"
 +                @"    return uint(any(abs(as_type<float3>(p)) > 100000.0f));\n"
 +                @"}\n"
++                @"#ifdef NATIVE_POSITION_PACKED\n"
++                @"kernel void native_position_packed(device uchar *pool [[buffer(3)]],\n"
++                @"#else\n"
 +                @"kernel void native_position_quads(device uchar *pool [[buffer(3)]],\n"
++                @"#endif\n"
 +                @"    constant Tile *tiles [[buffer(4)]], device atomic_uint *diag [[buffer(5)]],\n"
 +                @"    uint j [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {\n"
 +                @"    Tile a = tiles[j];\n"
++                @"#ifdef NATIVE_POSITION_PACKED\n"
++                @"    if (a.layout > 3u) {\n"
++                @"        uint starts = (a.layout >> 16) & ((2u << (t >> 5)) - 1u);\n"
++                @"        if (starts) {\n"
++                @"            uint base = (a.layout >> 8) & 255u;\n"
++                @"            a = tiles[base - popcount(starts)];\n"
++                @"            t -= (31u - clz(starts)) << 5;\n"
++                @"        }\n"
++                @"    }\n"
++                @"#endif\n"
 +                @"    uint k = 4u*t, end = 3u*a.count;\n"
 +                @"    if (k >= end) return;\n"
 +                @"    const device uint *v = (const device uint *)a.vb;\n"
@@ -5663,6 +6110,26 @@
 +                const char *fit = getenv("WINMAC_POSITION_FIT");
 +                native_position_fit_on = !fit || !strcmp(fit, "1") ? 1 :
 +                                         (!strcmp(fit, "split") ? 2 : 0);
++                const int selective = (!fit || !strcmp(fit,"auto")) && gpu.hasUnifiedMemory;
++                if (selective || (fit && !strcmp(fit, "pack"))) {
++                    // Compile separately: normal runs keep the plain quad PSO,
++                    // including when the optional variant is unavailable.
++                    NSString *packed = [@"#define NATIVE_POSITION_PACKED 1\n" stringByAppendingString:q];
++                    NSError *error = nil;
++                    id<MTLLibrary> plib = [gpu newLibraryWithSource:packed options:opts error:&error];
++                    id<MTLFunction> pfn = [plib newFunctionWithName:@"native_position_packed"];
++                    id<MTLComputePipelineState> pipe = pfn ?
++                        [gpu newComputePipelineStateWithFunction:pfn error:&error] : nil;
++                    if (pipe && pipe.threadExecutionWidth == 32 &&
++                        pipe.maxTotalThreadsPerThreadgroup >= NativePosQuadWidth) {
++                        native_position_packed_pipeline = pipe;
++                        native_position_fit_on = selective ? 4 : 3;
++                    } else {
++                        native_position_fit_on = 1;
++                        fprintf(stderr, "winmac_metal: position pack fallback: %s\n",
++                                error.localizedDescription.UTF8String ?: "unsupported threadgroup");
++                    }
++                }
 +                native_position_width = NativePosQuadWidth;
 +                state = ps;
 +                return;
@@ -6251,6 +6718,53 @@
 +{
 +    uint64_t bytes = records * stride;
 +    return s->descriptors ? bytes : (bytes + 15) & ~UINT64_C(15);
++}
+--- /dev/null
++++ b/tools/metal/bridge/native-short-stream.h
+@@ -0,0 +1,44 @@
++#pragma once
++#include <stdint.h>
++
++// Preserve the original short kernel, its one-thread groups and shared budget.
++// The CPU owns offsets, not the argument contents. A homogeneous batch needs
++// one input base plus one eight-byte {byte offset, kind/vertices} code per job.
++typedef struct { uint64_t input; uint32_t output, stride; } NativeShortStream;
++typedef struct { uint32_t offset, bits; } NativeShortCode;
++_Static_assert(sizeof(NativeShortStream)==16 && sizeof(NativeShortCode)==8, "short stream ABI");
++typedef struct { uint64_t handle; uint32_t high, low, kind; } NativeShortRange;
++
++static inline int native_short_range_note(NativeShortRange *s, const uint64_t *c)
++{
++    if (!c[1] || (s->handle && s->handle!=c[1]) || (c[2]&3) || c[2]>UINT32_MAX ||
++        c[4]!=1 || c[5] || c[0]>5 || c[0]==2 || (c[0]>=4 && c[8]>4095)) return 0;
++    if (!s->handle || c[2]<s->low) s->low=(uint32_t)c[2];
++    if (s->kind<c[0]) s->kind=(uint32_t)c[0];
++    s->handle=c[1];
++    if (s->high<c[2]) s->high=(uint32_t)c[2];
++    return 1;
++}
++
++static inline uint64_t native_short_stream_bytes(uint64_t n)
++{
++    return 16u + ((8u*n + 15u) & ~UINT64_C(15));
++}
++
++static inline int native_short_stream_ok(const NativeShortRange *r, uint64_t n,
++        uint64_t address, uint64_t used, uint64_t descriptors)
++{
++    if (!r->handle || !address || (address&3) || address > UINT64_MAX-19u-r->high ||
++        n<8 || n>UINT32_MAX/32u || used<16 || used>UINT32_MAX) return 0;
++    // No geometry operands in separated layouts (native_scratch_note).
++    // Keep the old 48-byte reservation per job otherwise, protecting all offsets.
++    if (!descriptors) return !(used&15) && n<=(UINT32_MAX-used)/80u;
++    return !(used&3) && !(descriptors&15) && descriptors>=used && descriptors<=UINT32_MAX &&
++        n<=(descriptors-used)/20u && native_short_stream_bytes(n)<=UINT32_MAX-descriptors;
++}
++
++static inline NativeShortCode native_short_stream_code(const uint64_t *c)
++{
++    const uint32_t verts=c[0]>=4 ? (uint32_t)c[8] : 0;
++    return (NativeShortCode){ (uint32_t)c[2], (uint32_t)c[0] | (verts<<20) };
 +}
 --- /dev/null
 +++ b/tools/metal/bridge/native-size.h
