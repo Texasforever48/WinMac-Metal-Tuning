@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// First-run preparation for V23 Portable. Both WinMac stages exit before gameplay.
+// First-run preparation for V24 Portable. Both WinMac stages exit before gameplay.
 import AppKit
 import CryptoKit
+import Metal
 
 enum Stage: String, CaseIterable {
     case shaders = "only", pipelines
@@ -19,7 +20,8 @@ enum Stage: String, CaseIterable {
         case .pipelines:
             pattern = #"(?m)^Metal pipelines: (all [1-9][0-9]* pipelines already cached|[1-9][0-9]* of [1-9][0-9]* resolved)"#
         }
-        return log.range(of: pattern, options: .regularExpression) != nil
+        return log.range(of: pattern, options: .regularExpression) != nil &&
+            log.range(of: #"\b[1-9][0-9]* write failures?"#, options: .regularExpression) == nil
     }
 }
 
@@ -33,7 +35,7 @@ final class PreparationWindow {
     private var current: Stage?
 
     init() {
-        panel.title = "WinMac V23"
+        panel.title = "WinMac V24"
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
         heading.font = .systemFont(ofSize: 17, weight: .semibold)
@@ -82,12 +84,19 @@ extension Runtime {
         if let stage = stage {
             env["WINMAC_PREWARM"] = stage.rawValue
             env["WINMAC_PREWARM_WINDOW"] = "0"
+            env["WINMAC_PREWARM_JOBS"] = "2"
+            env["WINMAC_METAL_COMPILER_JOBS"] = "2"
         }
         for key in ["USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "__CF_USER_TEXT_ENCODING", "SHELL"] {
             env[key] = ProcessInfo.processInfo.environment[key]
         }
         env["HOME"] = home.path
-        env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
+        env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+        env["WINE"] = engine.child("target/wine-cx/bin/wine").path
+        env["WINEPREFIX"] = engine.child("target/wineprefix-play").path
+        env["WINMAC_HELPER_DXC"] = engine.child("target/dxc-d3dmetal").path
+        env["DXC_LIB"] = engine.child("target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libdxcompiler.dylib").path
+        env["WINMAC_APP_ICON"] = Bundle.main.resourceURL?.child("WinMac.icns").path
         let p = Process()
         p.currentDirectoryURL = engine
         p.executableURL = URL(fileURLWithPath: "/bin/bash")
@@ -101,6 +110,9 @@ extension Runtime {
 
     func cacheKey() throws -> Data {
         var key = hashes
+        key["build"] = "WinMac 1.3-6 / V24.0"
+        key["device"] = hardware?.label ?? "offline"
+        key["variant"] = cacheID
         key["system"] = ProcessInfo.processInfo.operatingSystemVersionString
         key["root"] = root.path
         key["engine"] = engine.path
@@ -118,7 +130,7 @@ extension Runtime {
             guard (try? validate(url, folder: true)) != nil else { return [] }
             return (try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)) ?? []
         }
-        let shaderDir = session.child("Cache/shaders")
+        let shaderDir = cache.child("shaders")
         let hasWarm = children(shaderDir).contains { folder in
             children(folder).contains { file in
                 file.lastPathComponent.hasPrefix("warm-") && file.pathExtension == "done" &&
@@ -126,13 +138,17 @@ extension Runtime {
             }
         }
         guard hasWarm else { return false }
-        let archives = children(session.child("MetalCache")).filter { $0.lastPathComponent.hasPrefix("metal-cache-") }
+        let archives = children(metalCache).filter { $0.lastPathComponent.hasPrefix("metal-cache-") }
         let hasLibraries = archives.contains { folder in
-            children(folder).contains { $0.lastPathComponent.hasPrefix("pipelines") && $0.pathExtension == "metallib" && $0.regular }
+            children(folder).contains { file in
+                file.lastPathComponent.hasPrefix("pipelines") && file.pathExtension == "metallib" &&
+                file.regular && file.physical.path == file.path &&
+                ((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) > 0
+            }
         }
         guard hasLibraries else { return false }
         if stage == .shaders { return true }
-        let index = session.child("Cache/pipelines/prebuilt-metal-pipelines.txt")
+        let index = cache.child("pipelines/prebuilt-metal-pipelines.txt")
         return index.regular && index.physical.path == index.path &&
             ((try? index.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) > 0
     }
@@ -143,7 +159,7 @@ extension Runtime {
         defer { progress?.panel.orderOut(nil) }
         var changed = force
         for stage in Stage.allCases {
-            let stamp = session.child("Cache/v23-" + stage.rawValue + ".stamp")
+            let stamp = cache.child("v24-" + stage.rawValue + ".stamp")
             try validate(stamp, folder: false)
             if !changed, (try? Data(contentsOf: stamp)) == key, evidence(stage) { continue }
             changed = true

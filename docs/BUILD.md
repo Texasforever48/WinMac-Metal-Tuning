@@ -1,49 +1,30 @@
-# Building WinMac V23
+# Building WinMac V24
 
-[简体中文](zh-CN/BUILD.md) · [Installation](../README.md) · [Rendering changes](RENDERING.md) · [Test results](RESULTS.md)
+[简体中文](zh-CN/BUILD.md) · [Installation](../README.md)
 
-Use an Apple Silicon Mac with macOS 26.4 or later, Python 3.9+, and Xcode or Command Line Tools with a macOS 26 or newer SDK. The V23 release used Apple Clang 21, Swift 6.4.2 and the macOS 27.2 SDK.
-
-Run the commands from the repository root. Choose a **new output directory** for each build, outside the game and engine folders. You can build offline without installing Silvex or the game.
-
-## Build the app
+Use an Apple Silicon Mac, macOS 26.4 or later, Python 3.9+ and Apple Command Line Tools with a macOS 26 or later SDK. Run from the repository root. Select a new output directory outside any engine or game.
 
 ```sh
-python3 -I -B build/package.py --output ../V23-package
+python3 -I -B build/package.py --output ../V24-package
 ```
 
-The output includes `WinMac V23.app` and `WinMac-V23-macOS-arm64.zip`. [The packaging script](../build/package.py) builds both Metal libraries, compiles the [Swift launcher](../app/), bundles the [preset](../app/profile.json) and license notices, then signs the app locally. Run it again after editing the launcher or preset.
-
-## Work on the Metal bridge
-
-For a faster build when editing rendering code, compile just the libraries.
+To check the original two library hashes, use Apple Clang 21.0.0 (clang-2100.4.1.1) and SDK 27.2 with the matching command line tools. The release was built with these commands. Omit the DEVELOPER_DIR setting if these tools are already selected.
 
 ```sh
-python3 -I -B build/rebuild.py --output ../V23-bridges
+export DEVELOPER_DIR=/Library/Developer/CommandLineTools
+python3 -I -B build/rebuild.py --verify-reference --output ../V24-bridges
+python3 -I -B build/package.py --verified-metal ../V24-bridges --output ../V24-verified
 ```
 
-[The build script](../build/rebuild.py) reads the Objective-C source embedded in [metal-bridge.sh](../bridge-src/tools/macos/metal-bridge.sh) without running the shell script. It compiles the [bridge sources](../bridge-src/) into two libraries under `../V23-bridges/`.
+The optional reference check is sensitive to toolchain and SDK differences. Both library signatures and hashes are checked when reusing a build. See [bridge sources](../bridge-src/) and [patch](../patches/). To develop local bridge changes, refresh the affected patch and source hashes in patches/manifest.json before packaging. No game or installed engine is needed to build.
 
-- `arm64-unix/winmac_metal.dylib` runs during native shader preparation.
-- `x86_64-unix/winmac_metal.so` runs with the x86-64 Wine process.
+## Local validation
 
-[The rendering patch](../patches/render.patch) shows the changes from WinMac 1.3-6 as shipped with Silvex 1.2.3. The sources already include those changes. Leave the installed engine untouched.
-
-## Test the packaged app
-
-Finish setting up WinMac 1.3-6 in Silvex and quit any running WinMac game. The tests read five helper files from the local engine and use temporary folders. They require no game files.
+The launcher has a read-only `--hardware` command. It prints the actual Metal capabilities and device-adjusted settings. The optional verification script imports the recipient's own engine to a temporary folder. It checks the original preset before hardware adjustments, without launching Wine or the game. Pass the actual app and actual game directory as arguments.
 
 ```sh
-python3 -I -B tests/native_smoke.py "../V23-package/WinMac V23.app"
-python3 -I -B tests/warmup_smoke.py "../V23-package/WinMac V23.app"
+"/Applications/WinMac V24.app/Contents/MacOS/WinMacV24" --hardware
+python3 -I -B tests/verify_install.py "/Applications/WinMac V24.app" "/path/to/Game"
 ```
 
-The [launcher test](../tests/native_smoke.py) covers path handling, the effective preset and isolation of saves and caches. The [warm-up test](../tests/warmup_smoke.py) simulates shader and pipeline preparation, including failures, retries and cache reuse. Both accept `--engine "/path/to/WinMac-1.3"` for a custom installation.
-
-To inspect the launch settings for your own game folder without starting the game, replace the example path below.
-
-```sh
-"../V23-package/WinMac V23.app/Contents/MacOS/WinMacV23" --check --game "/path/to/Game"
-```
-
-The output contains local paths. Keep it private. To prepare real shaders and pipelines without launching the game, replace `--check` with `--warm`. This runs WinMac and writes local data under `~/Library/Application Support/WinMac-V23/`. In-game rendering and performance still require a play test.
+Keep output with local paths private. The GPL text and applicable notices are included. The package is locally signed. It is not notarized.

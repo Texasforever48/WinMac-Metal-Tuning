@@ -10,6 +10,8 @@
 #include "native-batch.h"
 #include "native-uniforms.h"
 #include "native-scratch.h"
+#include "native-short-stream.h"
+#include "native-draw-runs.h"
 #include "native-rt.h"
 #include "native-as-grid.h"
 #include "native-decode.h"
@@ -535,14 +537,24 @@ static const char *NATIVE_SHORT_DRAW_SOURCE =
     "}\n"
     "#ifdef SHORT_UNCOUNTED\n"
     "struct ShortJob { ulong input; uint offset, bits; };\n"
+    "#ifdef SHORT_STREAM\n"
+    "struct ShortHeader { ulong input; uint output, stride; };\n"
+    "kernel void native_short_draw(device const ShortHeader *stream [[buffer(0)]],\n"
+    "#else\n"
     "kernel void native_short_draw(device const ShortJob *jobs [[buffer(0)]],\n"
+    "#endif\n"
     "#else\n"
     "kernel void native_short_draw(device const ClampJob *jobs [[buffer(0)]],\n"
     "#endif\n"
     "        device atomic_uint *budget [[buffer(1)]], device uchar *base [[buffer(2)]],\n"
     "        uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {\n"
     "#ifdef SHORT_UNCOUNTED\n"
+    "#ifdef SHORT_STREAM\n"
+    "    uint2 code = ((device const uint2 *)(stream+1))[tg];\n"
+    "    ShortJob s = { stream->input+code.x, stream->output+tg*stream->stride, code.y };\n"
+    "#else\n"
     "    ShortJob s = jobs[tg];\n"
+    "#endif\n"
     "    ClampJob r = {s.input, 0ul, s.offset, s.bits & 7u, ((s.bits >> 8) & 4095u) << 2,\n"
     "                  ((s.bits >> 3) & 31u) + 1u, 0u, 0u, s.bits >> 20, 0u};\n"
     "#else\n"
@@ -639,6 +651,26 @@ static id<MTLComputePipelineState> mtl4_uncounted_draw_pipeline(void)
         }
     });
     return made;
+}
+
+// Only reached after the original short uncounted path is available.
+static id<MTLComputePipelineState> mtl4_short_stream_pipeline(void)
+{
+    static dispatch_once_t once;
+    static id<MTLComputePipelineState> state;
+    dispatch_once(&once, ^{
+        const char *n00 = getenv("WINMAC_METAL_MESH_N00");
+        NSString *source = [NSString stringWithFormat:@"#define SHORT_STREAM 1\n#define SHORT_UNCOUNTED 1\n#define CLAMP_V11 1\n%s%s\n%s",
+            n00 && atoi(n00) ? "#define MESH_N00 1\n" : "", CLAMP_SOURCE, NATIVE_SHORT_DRAW_SOURCE];
+        NSError *err = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&err];
+        id<MTLFunction> fn = [lib newFunctionWithName:@"native_short_draw"];
+        id<MTLComputePipelineState> ps = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
+        if (ps && ps.threadExecutionWidth==32 && ps.maxTotalThreadsPerThreadgroup>=32) state=ps;
+        else fprintf(stderr,"winmac_metal: short stream unavailable, retaining short draw: %s\n",
+            err.localizedDescription.UTF8String ?: "unsupported width");
+    });
+    return state;
 }
 
 // One group per original job, even in mixed batches. Do not use the
@@ -1280,10 +1312,18 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         static uint64_t ix_runs, ix_saved, ix_groups, pos_groups, rect_calls, rect_capacity, rect_tail;
         static uint64_t ix_bins[6], pos_bins[6];
         static dispatch_once_t audit_once;
-        static int mixed_mode, fit_index;
+        static int mixed_mode, fit_index, draw_runs_mode, short_stream_mode;
+        static uint64_t packed_runs, packed_tiles, packed_groups, packed_saved;
+        static uint64_t pos_all, pos_full, pos_mixed, pos_tails, pos_ideal;
+        static uint64_t run_batches, run_jobs, run_saved, run_unfit;
+        static uint64_t ss_batches, ss_jobs, ss_saved, ss_geometry, ss_rebased;
+        static uint64_t ss_small, ss_diverse, ss_other, ss_skipped;
         dispatch_once(&audit_once, ^{
             const char *mf=getenv("WINMAC_DRAW_MIXED"), *fi=getenv("WINMAC_INDEX_FIT");
             mixed_mode = mf && !strcmp(mf,"1");
+            const char *dr=getenv("WINMAC_DRAW_RUNS"), *ss=getenv("WINMAC_SHORT_STREAM");
+            draw_runs_mode = dr && !strcmp(dr,"1");
+            short_stream_mode = !ss || !strcmp(ss,"1");
             fit_index = !fi || !strcmp(fi,"1");
         });
         static uint64_t source_batches, source_jobs, source_saved, source_candidates;
@@ -1389,6 +1429,10 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             !profile_cpu && scratch_bytes <= UINT32_MAX;
         const int grid_xyz = plan_compute && rt_pack && native_grid_xyz();
         const int draw_sources = !rt_trace && native_draw_sources_enabled();
+        const int runs_mode = draw_runs_mode && compact && plan_sync && !capture && !rt_trace &&
+            !draw_sources && device.hasUnifiedMemory;
+        const int short_mode = short_stream_mode && compact && plan_sync && !capture && !rt_trace &&
+            !mixed_mode && device.hasUnifiedMemory;
         const int pointer_mode = grid_xyz ? native_grid_pointer_mode() : 0;
         // Diagnostic only. Preserve the original scheduling at a contended budget by default.
         static dispatch_once_t trim_once;
@@ -2563,6 +2607,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     uint64_t stream_handle = 0;
                     int stream_ok = simple_draws && !rt_trace;
                     int sources_ok = stream_ok && draw_sources;
+                    int runs_ok = stream_ok && (runs_mode || short_mode);
+                    NativeDrawRuns runs;
+                    native_draw_runs_init(&runs);
+                    int range_ok = runs_ok;
+                    NativeShortRange range = {0};
                     NativeDrawKeys sources;
                     sources.count = 0;
                     unsigned short_width = simple_draws ? 1u : 0u;
@@ -2607,6 +2656,16 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     stream_ok = stream_ok && simple_draws && native_stream_accept(&stream_handle, w + i + 1);
                                     sources_ok = sources_ok && simple_draws &&
                                         native_draw_collect(&sources, stream_handle, stream_ok, w + i + 1);
+                                    if (runs_ok) {
+                                        const uint64_t *cmd=w+i+1;
+                                        if (range_ok && ((range.handle && range.handle!=cmd[1]) || cmd[2]>UINT32_MAX)) {
+                                            range_ok=0;
+                                            if (n_jobs) runs_ok=native_draw_runs_seed(&runs,range.handle,range.low,
+                                                range.high,range.kind,n_jobs);
+                                        }
+                                        if (range_ok) runs_ok=range_ok=native_short_range_note(&range,cmd);
+                                        else if (runs_ok) runs_ok=native_draw_runs_short_note(&runs,cmd);
+                                    }
                                     short_width = native_short_draw_width(short_width, w + i + 1);
                                     no_counts &= native_short_uncounted(w + i + 1);
                                     n_jobs++;
@@ -2635,7 +2694,37 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         const int as_stream = draw_pack && stream_ok && native_stream_pso && n_jobs <= UINT32_MAX;
                         // Only specialize V22's packed fallback. Never split, sort, or
                         // change the groups competing for this command buffer's budget.
-                        int as_sources = draw_pack && !stream_ok && sources_ok &&
+                        int as_runs = runs_mode && draw_pack && !stream_ok && runs_ok && native_stream_pso &&
+                            native_draw_runs_eligible(&runs,n_jobs,layout.descriptors,scratch_used);
+                        int as_short_runs = short_mode && !range_ok && runs_ok && uncounted &&
+                            short_width==1 && native_draw_runs_short_eligible(&runs,n_jobs,layout.descriptors,scratch_used);
+                        if (as_runs || as_short_runs) {
+                            for (uint32_t j=0; j<runs.count; ++j)
+                                runs.base[j]=native_cached_address(&clamp_cache.input,runs.key[j],
+                                    &batch.clamp_input,native_resolve_gpu);
+                            if (!native_draw_runs_prepare(&runs)) {
+                                run_unfit+=n_jobs;
+                                as_runs=as_short_runs=0;
+                            }
+                        }
+                        uint64_t short_base=0;
+                        __unsafe_unretained id<MTLComputePipelineState> ss_pipe=nil;
+                        if (as_short_runs) {
+                            short_base=runs.origin;
+                            ss_pipe=mtl4_short_stream_pipeline();
+                        } else if (short_mode && range_ok && uncounted && short_width==1 && n_jobs>=8) {
+                            short_base=native_cached_address(&clamp_cache.input,range.handle,
+                                &batch.clamp_input,native_resolve_gpu);
+                            if (native_short_stream_ok(&range,n_jobs,short_base,scratch_used,layout.descriptors))
+                                ss_pipe=mtl4_short_stream_pipeline();
+                        }
+                        if (compact && short_mode && !draw_pack && !ss_pipe) {
+                            if (!uncounted || short_width!=1) ss_other+=n_jobs;
+                            else if (n_jobs<8) ss_small+=n_jobs;
+                            else if (!range_ok) ss_diverse+=n_jobs;
+                            else ss_skipped+=n_jobs;
+                        }
+                        int as_sources = draw_pack && !as_runs && !stream_ok && sources_ok &&
                             sources.count >= 2 && native_table_pso && n_jobs <= UINT32_MAX;
                         if (as_sources) {
                             for (uint32_t j = 0; j < sources.count; ++j) {
@@ -2645,24 +2734,48 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                 sources.base[j] = base;
                             }
                         }
-                        if (draw_pack && !stream_ok && !rt_trace) source_candidates += n_jobs;
-                        const u64 bytes = as_stream && layout.descriptors ? native_stream_bytes(n_jobs) :
+                        if (draw_pack && !stream_ok && !as_runs && !rt_trace) source_candidates += n_jobs;
+                        const u64 bytes = (as_stream || as_runs) && layout.descriptors ? native_stream_bytes(n_jobs) :
+                            ss_pipe && layout.descriptors ? native_short_stream_bytes(n_jobs) :
                             as_sources && layout.descriptors ? native_draw_table_bytes(n_jobs) : n_jobs * job_size;
                         const u64 jobs_off = native_scratch_jobs(&layout, &scratch_used, bytes);
                         struct clamp_job *jobs = (struct clamp_job *)(mtl4_scratch_cpu(&scratch_view, scratch) + jobs_off);
                         uint32_t *codes = NULL;
                         uint64_t *source_words = NULL;
-                        if (as_stream) {
+                        NativeShortCode *short_codes=NULL;
+                        if (as_stream || as_runs) {
                             NativeDrawStream *header = (NativeDrawStream *)jobs;
                             *header = (NativeDrawStream){
-                                native_cached_address(&clamp_cache.input, stream_handle, &batch.clamp_input, native_resolve_gpu),
+                                as_runs ? runs.origin :
+                                    native_cached_address(&clamp_cache.input, stream_handle, &batch.clamp_input, native_resolve_gpu),
                                 (uint32_t)scratch_used, (uint32_t)native_scratch_output(&layout, 1, 20)
                             };
                             codes = (uint32_t *)(header + 1);
                             draw_pack = native_stream_pso;
-                            ++stream_batches;
-                            stream_jobs += n_jobs;
-                            stream_saved += n_jobs * sizeof(NativeDrawJob) - native_stream_bytes(n_jobs);
+                            if (as_runs) {
+                                if (!run_batches) fprintf(stderr,"winmac_metal: draw runs active jobs=%llu keys=%u longest=%u\n",
+                                    (unsigned long long)n_jobs,runs.count,runs.longest);
+                                ++run_batches;
+                                run_jobs+=n_jobs;
+                                run_saved+=n_jobs*sizeof(NativeDrawJob)-native_stream_bytes(n_jobs);
+                            } else {
+                                ++stream_batches;
+                                stream_jobs += n_jobs;
+                                stream_saved += n_jobs * sizeof(NativeDrawJob) - native_stream_bytes(n_jobs);
+                            }
+                        } else if (ss_pipe) {
+                            const uint32_t stride = layout.descriptors ? 20u : 32u;
+                            NativeShortStream *hdr=(NativeShortStream *)jobs;
+                            *hdr=(NativeShortStream){short_base,(uint32_t)scratch_used,stride};
+                            short_codes=(NativeShortCode *)(hdr+1);
+                            if (!ss_batches) fprintf(stderr,"winmac_metal: short stream active jobs=%llu stride=%u\n",
+                                (unsigned long long)n_jobs,stride);
+                            ++ss_batches;
+                            ss_jobs+=n_jobs;
+                            ss_saved+=n_jobs*sizeof(NativeShortJob)-native_short_stream_bytes(n_jobs);
+                            if (!simple_draws) ss_geometry+=n_jobs;
+                            if (as_short_runs) ss_rebased+=n_jobs;
+                            uncounted=ss_pipe;
                         } else if (as_sources) {
                             NativeDrawTable *table = (NativeDrawTable *)jobs;
                             *table = (NativeDrawTable){0};
@@ -2691,9 +2804,18 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     u64 out_off = scratch_used;
                                     scratch_used += native_scratch_output(&layout, c[4], rec_bytes);
                                     NativeClampAddresses addr = {0};
-                                    if (!codes && !source_words) addr = native_clamp_addresses(&clamp_cache, c,
+                                    if (!codes && !source_words && !short_codes) addr = native_clamp_addresses(&clamp_cache, c,
                                         compact ? &batch : NULL, native_resolve_gpu);
-                                    if (as_stream) {
+                                    if (short_codes) {
+                                        NativeShortCode code=native_short_stream_code(c);
+                                        if (as_short_runs && !native_draw_runs_short_code(&runs,c,&code.offset)) {
+                                            ok=0; break;
+                                        }
+                                        short_codes[ji++]=code;
+                                    } else if (as_runs) {
+                                        if (!native_draw_runs_code(&runs,c,&codes[ji])) { ok=0; break; }
+                                        ++ji;
+                                    } else if (as_stream) {
                                         codes[ji++] = native_stream_code(c);
                                     } else if (as_sources) {
                                         if (!native_draw_table_code(&sources, c, &source_words[ji])) { ok = 0; break; }
@@ -2721,7 +2843,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             }
                             i += l;
                         }
-                        if (as_sources && (!ok || ji != n_jobs)) { ok = 0; break; }
+                        if ((as_sources || as_runs || short_codes) && (!ok || ji != n_jobs)) { ok = 0; break; }
                         M4_PREP_DISPATCH();
                         if (!ok) break;
                         if (compute_dirty) {
@@ -4036,30 +4158,58 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             // first later single dispatch to bind all its inputs.
                             memset(rt_slots, 0, 3*sizeof(*rt_slots));
                         }
-                        if (!reuse || last_fast_position != 3) {
-                            [ce4 setComputePipelineState:tp];
+                        // All source bounds, output disjointness and TLAB space have
+                        // already been checked by native_position_plan and its caller.
+                        NativePositionGrid grid = {plan.groups, native_position_width};
+                        if (compact) {
+                            pos_full+=plan.full;
+                            pos_all+=plan.groups;
+                            pos_tails+=plan.groups-plan.full;
+                            pos_mixed+=plan.full && plan.full<plan.groups;
+                            pos_ideal+=plan.segments*32u;
+                        }
+                        if (native_position_fit_on && grid.width == NativePosQuadWidth) {
+                            if (native_position_fit_on == 4 && native_position_packed_pipeline)
+                                grid=native_position_select(tiles,plan);
+                            else if (native_position_fit_on == 3 && native_position_packed_pipeline)
+                                grid=native_position_pack(tiles,plan.groups);
+                            else if (native_position_fit_on == 2)
+                                grid=native_position_fit(tiles,plan.groups,tlab_cap-tlab_used);
+                            else grid=native_position_trim(tiles,plan.groups);
+                        }
+                        const int combined = grid.groups<plan.groups;
+                        const int route = combined ? 4 : 3;
+                        if (!reuse || last_fast_position != route) {
+                            [ce4 setComputePipelineState:combined ? native_position_packed_pipeline : tp];
                             M4_RESET_C();
                         }
-                        last_fast_position = 3;
+                        last_fast_position=route;
                         mtl4_rt_bind(at_c, rt_slots, rt_stats, reuse, 3, ppool, 0);
-                        NativePositionGrid grid = {plan.groups, native_position_width};
-                        if (native_position_fit_on && grid.width == NativePosQuadWidth)
-                            grid = native_position_fit_on == 2
-                                ? native_position_fit(tiles, plan.groups, tlab_cap - tlab_used)
-                                : native_position_trim(tiles, plan.groups);
                         if (compact) {
                             const unsigned z=grid.width;
                             pos_groups+=grid.groups;
                             pos_bins[z<=32?0:z<=64?1:z<=128?2:z<=256?3:z<384?4:5]+=grid.groups;
+                            if (combined) {
+                                if (!packed_runs) fprintf(stderr,"winmac_metal: position pack active tiles=%u groups=%u width=%u\n",
+                                    plan.groups,grid.groups,grid.width);
+                                ++packed_runs;
+                                packed_tiles+=plan.groups;
+                                packed_groups+=grid.groups;
+                                // Additional savings over the V23 trim, not the full-width base.
+                                packed_saved+=(plan.groups-grid.groups)*grid.width;
+                            }
+                            if (grid.width < native_position_width) {
+                                if (!fitted_runs) fprintf(stderr,"winmac_metal: position fit active width=%u\n",grid.width);
+                                ++fitted_runs;
+                                const unsigned baseline=combined ? plan.groups : grid.groups;
+                                fitted_saved+=plan.groups*native_position_width-baseline*grid.width;
+                                fitted_extra+=baseline-plan.groups;
+                            }
                         }
-                        if (compact && grid.width < native_position_width) {
-                            if (!fitted_runs)
-                                fprintf(stderr, "winmac_metal: position fit active width=%u\n", grid.width);
-                            ++fitted_runs;
-                            fitted_saved += plan.groups*native_position_width - grid.groups*grid.width;
-                            fitted_extra += grid.groups-plan.groups;
-                        }
-                        [at_c setAddress:M4_TLAB(tiles, grid.groups*sizeof(*tiles)) atIndex:4];
+                        // Packed leaders can reference every follower, even though
+                        // there are fewer threadgroups. Never truncate the upload.
+                        const unsigned uploaded = combined ? plan.groups : grid.groups;
+                        [at_c setAddress:M4_TLAB(tiles, uploaded*sizeof(*tiles)) atIndex:4];
                         mtl4_rt_bind(at_c, rt_slots, rt_stats, reuse, 5, diag, 0);
                         [ce4 dispatchThreadgroups:MTLSizeMake(grid.groups, 1, 1)
                             threadsPerThreadgroup:MTLSizeMake(grid.width, 1, 1)];
@@ -4267,6 +4417,12 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 }
                 if (compact && batch.dispatches++ % 120 == 0) {
                     native_batch_report(&batch);
+                    fprintf(stderr,"winmac_metal: position pack runs=%llu tiles=%llu groups=%llu saved=%llu input_tiles=%llu full=%llu tails=%llu mixed=%llu ideal_quad_lanes=%llu\n",
+                        packed_runs,packed_tiles,packed_groups,packed_saved,pos_all,pos_full,pos_tails,pos_mixed,pos_ideal);
+                    fprintf(stderr,"winmac_metal: draw runs batches=%llu jobs=%llu saved=%llu unfit=%llu\n",
+                        run_batches,run_jobs,run_saved,run_unfit);
+                    fprintf(stderr,"winmac_metal: short stream batches=%llu jobs=%llu saved=%llu rebased=%llu nonsimple=%llu small=%llu diverse=%llu other=%llu skipped=%llu\n",
+                        ss_batches,ss_jobs,ss_saved,ss_rebased,ss_geometry,ss_small,ss_diverse,ss_other,ss_skipped);
                     fprintf(stderr, "winmac_metal: mixed draw candidate_batches=%llu jobs=%llu single=%llu peak=%llu longest=%llu"
                         " short=%llu generic=%llu ineligible=%llu pso_fallback=%llu slots_saved=%llu\n",
                         mix_candidates,mix_jobs,mix_one,mix_peak,mix_longest,mix_short,mix_generic,mix_ineligible,mix_no_ps,mix_saved);

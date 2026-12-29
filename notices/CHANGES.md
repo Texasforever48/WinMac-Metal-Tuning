@@ -1,7 +1,7 @@
-# WinMac V23
+# WinMac V24
 
-Modified by Texasforever48 on 2026-12-27. Based on the WinMac 1.3-6 Metal bridge shipped with Silvex 1.2.3. Distributed under GPL-3.0-or-later without warranty. See LICENSE, NOTICE and NOTICE-Silvex in the app.
+Modified by Texasforever48 on 2026-12-27 and 2026-12-28. Based on the WinMac 1.3-6 Metal bridge distributed with Silvex 1.2.3. Distributed under GPL-3.0-or-later without warranty. See LICENSE, NOTICE and NOTICE-Silvex.
 
-V23 adjusts the size of ray tracing workgroups, packs eligible indirect compute addresses into eight bytes and skips redundant rectangle and draw processing. The patch against WinMac changes seven source files and adds sixteen headers. The macOS launcher builds caches locally and stores V23 saves separately.
+The patch changes seven source files and adds eighteen headers. V24 groups partially filled geometry tiles and batches short draws where the Metal device and draw inputs permit. The launcher imports a private local runtime, checks device capabilities and isolates cache variants, settings and saves.
 
-[Corresponding source and build scripts](https://github.com/Texasforever48/WinMac-Metal-Tuning/tree/v23) cover both bridge libraries, the launcher, preset and icon. The user supplies Silvex, five unmodified WinMac helpers and the game.
+Source.zip in Contents/Resources contains the corresponding launcher, icon, bridge sources, patch, preset and build scripts. The user supplies Silvex 1.2.3, its prepared WinMac 1.3-6 installation with the Apple graphics components, and compatible game files. No Wine runtime, Apple toolkit or game is distributed with this app.

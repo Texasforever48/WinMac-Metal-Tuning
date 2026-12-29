@@ -1,42 +1,70 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// V23 Portable, 2026-12-27
+// V24 Portable, 2026-12-27
 import AppKit
 import Foundation
 
-// The command-line diagnostics never run the game, open panels or sample the GPU.
+// Read-only checks and disposable offline staging. No gameplay entry point here.
 func offline(_ args: [String]) throws {
-    let usage = Issue("用法为 --check 或 --warm 加 --game 路径 [--engine 路径] [--support 路径]。仅测试时可用 --prepare 并指定临时目录。",
-                      "Use --check or --warm with --game PATH [--engine PATH] [--support PATH]. --prepare requires temporary --support.")
-    guard let mode = args.first, ["--check", "--prepare", "--warm"].contains(mode), args.count % 2 == 1 else { throw usage }
+    let usage = Issue("用法为 --check --game 路径 [--engine 路径] 或 --check-inputs --silvex 路径 [--engine 路径]。",
+                      "Use --check --game PATH [--engine PATH] or --check-inputs --silvex PATH [--engine PATH].")
+    guard let mode = args.first, args.count % 2 == 1 else { throw usage }
+    if mode == "--hardware", args.count == 1 {
+        guard let gpu = Hardware.detect(), let url = Bundle.main.resourceURL else {
+            throw Issue("无法读取 Metal 设备。", "Cannot inspect Metal device.")
+        }
+        let data = try Data(contentsOf: url.child("profile.json"))
+        let base = try JSONDecoder().decode(Profile.self, from: data)
+        let report: [String: Any] = ["device": try JSONSerialization.jsonObject(with: JSONEncoder().encode(gpu)),
+                                      "mode": gpu.mode, "settings": gpu.resolve(base)]
+        FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]))
+        print("")
+        return
+    }
     var paths = [String: URL]()
     for i in stride(from: 1, to: args.count, by: 2) {
         let key = args[i], value = args[i + 1]
-        guard ["--engine", "--game", "--support"].contains(key), paths[key] == nil, !value.isEmpty else { throw usage }
-        paths[key] = URL(fileURLWithPath: value)
+        guard ["--engine", "--game", "--support", "--silvex"].contains(key), paths[key] == nil, !value.isEmpty else { throw usage }
+        paths[key] = URL(fileURLWithPath: value).standardizedFileURL
     }
-    guard let game = paths["--game"] else { throw usage }
-    let root = paths["--support"] ?? defaultSupport
-    let run = try Runtime(root: root, engine: paths["--engine"] ?? defaultEngine, game: game)
-    if mode == "--warm" {
-        if paths["--support"] != nil {
-            let tmp = fm.temporaryDirectory.physical
-            guard root.physical.inside(tmp), root.physical.pathComponents.count > tmp.pathComponents.count else { throw usage }
-        }
-        let lock = try LaunchLock(root)
-        try withExtendedLifetime(lock) {
-            try idle()
-            try run.install()
-            _ = try run.prepareForPlay(showWindow: false, force: false)
-        }
-        print("V23 cache ready. No game launched.")
+    let tmp = fm.temporaryDirectory.physical
+    let selectedRoot = paths["--support"] ?? defaultSupport
+    try validate(selectedRoot, folder: true)
+    let root = selectedRoot.physical
+    let installed = mode == "--check" && fm.fileExists(atPath: privateEngine.path)
+    let engine = paths["--engine"]?.physical ?? (installed ? privateEngine : defaultEngine)
+    func requireScratch(_ url: URL) throws {
+        guard url.physical.inside(tmp), url.physical.pathComponents.count > tmp.pathComponents.count,
+              !url.physical.inside(defaultSupport), !url.physical.inside(defaultEngine),
+              !url.physical.inside(privateEngine), !url.physical.inside(Bundle.main.bundleURL.physical)
+              else { throw usage }
+    }
+    if mode == "--stage-runtime" || mode == "--check-inputs" {
+        guard let app = paths["--silvex"], paths["--game"] == nil else { throw usage }
+        let source = LocalImport(app: app.physical, engine: engine)
+        if mode == "--stage-runtime" {
+            guard paths["--support"] != nil else { throw usage }
+            try requireScratch(root)
+            try validate(root, folder: true)
+            try source.install(to: root.physical)
+            try verifyLocal(root.physical)
+        } else { _ = try source.payload() }
+        print("Silvex 1.2.3 (9) / WinMac 1.3-6 / V24 OK")
         return
     }
-    if mode == "--prepare" {
-        let tmp = fm.temporaryDirectory.physical
-        guard paths["--support"] != nil, root.physical.inside(tmp),
-              root.physical.pathComponents.count > tmp.pathComponents.count else { throw usage }
+    guard let game = paths["--game"], paths["--silvex"] == nil else { throw usage }
+    let run = try Runtime(root: root, engine: engine, game: game)
+    if mode == "--check" {
+        if engine.child(importLabel).regular { try verifyLocal(engine) } else { try checkPins(engine) }
+    } else {
+        guard paths["--support"] != nil else { throw usage }
+        try requireScratch(root)
+        guard mode == "--prepare" else { throw usage }
+        try checkPins(engine)
         let lock = try LaunchLock(root)
-        try withExtendedLifetime(lock) { try run.install() }
+        try withExtendedLifetime(lock) {
+            try run.install()
+            try run.preservePicture()
+        }
     }
     FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: run.environment(), options: [.sortedKeys]))
     print("")
@@ -67,38 +95,11 @@ func folder(_ title: String, _ detail: String, _ prompt: String, _ start: URL?) 
 
 let cancel = tr("取消", "Cancel")
 let choose = tr("选择文件夹", "Choose Folder")
-func chooseEngine(_ saved: Paths?) -> URL? {
-    var engine = saved.map { URL(fileURLWithPath: $0.engine) } ?? defaultEngine
-    while true {
-        do {
-            try verifyEngine(engine)
-            return engine.physical
-        } catch {
-            let answer = dialog(tr("需要 Silvex · WinMac 1.3-6", "Silvex · WinMac 1.3-6 required"),
-                                error.localizedDescription + "\n\n" + engine.path,
-                                [choose, tr("打开 Silvex", "Open Silvex"), cancel])
-            if answer == 1 {
-                if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "io.github.zidhuship.Silvex") {
-                    NSWorkspace.shared.open(url)
-                } else {
-                    _ = dialog("WinMac V23", tr("未找到 Silvex。请先安装兼容版本并完成初始化。",
-                              "Silvex was not found. Install a compatible version and finish setup."), ["OK"])
-                }
-                return nil
-            }
-            guard answer == 0, let selection = folder("WinMac V23", tr("选择已安装的 WinMac-1.3 引擎目录。",
-                   "Select the installed WinMac-1.3 engine folder."), choose, supportBase) else { return nil }
-            engine = selection
-        }
-    }
-}
-
-func chooseGame(_ saved: Paths?, reset: Bool) -> URL? {
+func chooseGame(_ saved: Paths?, reset: Bool, gpu: Hardware) -> URL? {
     let previous = saved.flatMap { locateGame(URL(fileURLWithPath: $0.game)) }
     if let previous = previous, !reset { return previous }
-    let message = tr("选择 Game 文件夹或它的上一级目录。V23 会记住位置，并使用独立存档。\n原生 1080p   ·   24 FPS 目标   ·   MetalFX   ·   光线追踪",
-                     "Choose Game or its parent. V23 remembers the folder and uses separate saves.\nNative 1080p   ·   24 FPS target   ·   MetalFX   ·   Ray tracing")
-    while let url = folder("WinMac V23", message, tr("选择并启动", "Choose & Play"), previous?.deletingLastPathComponent()) {
+    let message = tr("选择 Game 文件夹或它的上一级目录。V24 会记住位置，并使用独立存档。","Choose Game or its parent. V24 remembers the folder and uses separate saves.") + "\n" + gpu.label
+    while let url = folder("WinMac V24", message, tr("选择并启动", "Choose & Play"), previous?.deletingLastPathComponent()) {
         if let game = locateGame(url) { return game }
         if dialog(tr("没有找到完整的游戏目录", "Game folder incomplete"), missingGame.localizedDescription,
                   [tr("重新选择", "Try Again"), cancel]) != 0 { break }
@@ -114,14 +115,15 @@ func idle() throws {
     try process.run()
     process.waitUntilExit()
     guard process.terminationReason == .exit && process.terminationStatus == 1 else {
-        throw Issue("请先退出其他正在运行的 WinMac 游戏，再打开 V23。", "Quit any running WinMac game before opening V23.")
+        throw Issue("请先退出其他正在运行的 WinMac 游戏，再打开 V24。", "Quit any running WinMac game before opening V24.")
     }
 }
 
-func launch(_ run: Runtime, refresh: Bool) throws {
-    let lock = try LaunchLock(run.root)
+func launch(_ run: Runtime, refresh: Bool, lock: LaunchLock) throws {
     try idle()
     try run.install()
+    try run.preservePicture()
+    try initializeWine(run)
     guard try run.prepareForPlay(showWindow: true, force: refresh) else { return }
     try idle()
     let stamp = DateFormatter()
@@ -131,6 +133,9 @@ func launch(_ run: Runtime, refresh: Bool) throws {
     let fd = open(file.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
     guard fd >= 0 else { throw Issue("无法创建本机日志。", "Could not create a local log.") }
     let log = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    if let hardware = run.hardware {
+        try log.write(contentsOf: Data(("WinMac V24 " + hardware.mode + " | " + hardware.label + "\n").utf8))
+    }
     let process = run.process(log)
     process.terminationHandler = { finished in
         DispatchQueue.main.async {
@@ -148,7 +153,7 @@ func launch(_ run: Runtime, refresh: Bool) throws {
     try process.run()
     let progress = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 420, height: 102),
                            styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
-    progress.title = "WinMac V23"
+    progress.title = "WinMac V24"
     progress.isReleasedWhenClosed = false
     let spinner = NSProgressIndicator(frame: NSRect(x: 22, y: 35, width: 32, height: 32))
     spinner.style = .spinning
@@ -156,9 +161,10 @@ func launch(_ run: Runtime, refresh: Bool) throws {
     let title = NSTextField(labelWithString: tr("正在启动游戏", "Starting the game"))
     title.font = .systemFont(ofSize: 15, weight: .semibold)
     title.frame = NSRect(x: 70, y: 54, width: 328, height: 23)
-    let info = NSTextField(labelWithString: tr("原生 1080p  ·  24 FPS 目标  ·  MetalFX", "Native 1080p  ·  24 FPS target  ·  MetalFX"))
+    let info = NSTextField(labelWithString: run.hardware?.label ?? "WinMac V24")
     info.textColor = .secondaryLabelColor
-    info.frame = NSRect(x: 70, y: 27, width: 338, height: 22)
+    info.font = .systemFont(ofSize: 11)
+    info.frame = NSRect(x: 70, y: 27, width: 344, height: 22)
     for view in [spinner, title, info] { progress.contentView?.addSubview(view) }
     progress.center()
     progress.orderFrontRegardless()
@@ -172,8 +178,33 @@ func interactive() throws {
     let modifiers = NSEvent.modifierFlags
     let reset = modifiers.contains(.option)
     let saved = Paths.load(defaultSupport)
-    guard let engine = chooseEngine(saved), let game = chooseGame(saved, reset: reset) else { return }
-    try launch(Runtime(root: defaultSupport, engine: engine, game: game), refresh: modifiers.contains(.shift))
+    let gpu = try checkComputer()
+    try idle()
+    let lock = try LaunchLock(defaultSupport)
+    if !gpu.fastBatch || !gpu.temporal || gpu.memoryGiB < 16 {
+        let ack = defaultSupport.child("hardware.json")
+        try validate(ack, folder: false)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let bytes = try encoder.encode(gpu)
+        if reset || (try? Data(contentsOf: ack)) != bytes {
+            var note = [gpu.label]
+            if !gpu.fastBatch {
+                note.append(tr("已跳过 Apple10 专用批处理，保留 1080p 和 24 FPS 目标。", "Apple10-specific batching disabled. The 1080p output and 24 FPS target are retained."))
+            }
+            if !gpu.usesRayQueries {
+                note.append(tr("将使用估算光照。阴影和反射与光追版会有差异。", "Estimated lighting will change shadows and reflections."))
+            }
+            if !gpu.temporal { note.append(tr("此设备无法使用时域 MetalFX。","Temporal MetalFX is unavailable on this device.")) }
+            if gpu.memoryGiB < 16 { note.append(tr("内存不足 16 GB。此配置尚未验证，可能会卡顿或退出。","Under 16 GB of memory. This unverified configuration may stutter or exit.")) }
+            guard dialog(tr("V24 兼容设置", "V24 compatibility settings"), note.joined(separator: "\n\n"),
+                         [tr("继续", "Continue"), cancel]) == 0 else { return }
+            try bytes.write(to: ack, options: .atomic)
+        }
+    }
+    guard let engine = try prepareEngine(force: modifiers.contains(.control)),
+          let game = chooseGame(saved, reset: reset, gpu: gpu) else { return }
+    try launch(Runtime(root: defaultSupport, engine: engine, game: game, hardware: gpu), refresh: modifiers.contains(.shift), lock: lock)
 }
 
 umask(0o077)
@@ -183,7 +214,7 @@ do {
     else { try offline(arguments) }
 } catch {
     if arguments.isEmpty {
-        _ = dialog("WinMac V23", error.localizedDescription, [tr("好", "OK")])
+        _ = dialog("WinMac V24", error.localizedDescription, [tr("好", "OK")])
     } else {
         FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
     }

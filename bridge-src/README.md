@@ -12,4 +12,4 @@ Start with [metal-bridge.sh](tools/macos/metal-bridge.sh). WinMac stores the mai
 | Temporal history and the final image | [mfx-calm.h](tools/metal/bridge/mfx-calm.h) · [native-aa.h](tools/metal/bridge/native-aa.h) |
 | Presentation timing | [frame-pace.h](tools/metal/bridge/frame-pace.h) · [display-guard.h](tools/metal/bridge/display-guard.h) |
 
-[Rendering notes](../docs/RENDERING.md) · [V23 patch](../patches/) · [Build both targets](../docs/BUILD.md)
+[V24 patch](../patches/) · [Build the app](../README.md)
