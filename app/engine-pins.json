@@ -1,0 +1,13 @@
+{
+  "target/dxc-d3dmetal": "632acfc8b44e585eee6dcaeeb8cec25e998ad0778b95833e41a439757d816253",
+  "target/release/winmac": "b76e81d8ec97541dc331a16c74ab2fdaa415edbcdfdeb5632f403a9ea96e3517",
+  "target/wine-cx/bin/wineserver": "b7f92a953974dd800ef100ca7c289954ee28d59ab1c4cb700f49e6569be9d1a3",
+  "target/wine-cx/lib/wine/x86_64-unix/ntdll.so": "29438ef0f393e593b20881c85d11af852625a18c82818cd180d8a6b9fbe7711a",
+  "target/x86_64-pc-windows-gnullvm/release/winmac.exe": "a6a9cf6730e950aecb50960405683304a3a733199b63ed461b4d5a093de6d8e9",
+  "tools/macos/game-app.sh": "692bb29ba71b72c2b3fa55f735c99c4aa310b08aca81419aa0a631e9b35216e4",
+  "tools/macos/play-main-mac.sh": "12ba291ff8852066667d0280f044417070d50c49fbfd418208ec4ba1161a3aa7",
+  "tools/macos/prewarm-metal.sh": "05bf955cabf4bdea833384ec20ee095a1ef3bdb79b6b1dacf8f8043e9836e0f3",
+  "tools/macos/rays.sh": "81b9a28cbea606b5e4edc73483ffc23972612e6ab69c7848f770b16b44c5ead4",
+  "tools/macos/repro-native.sh": "eb0c470ca9e996d98dfeffa5e1f822dd9205f01cf5def2b8c010dc2ce14ecb46",
+  "tools/macos/winmac.sh": "51853e59e870ab20d68fe9120143fae7c70c10d2b112eaad36449e00b552e84c"
+}
