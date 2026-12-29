@@ -17,13 +17,14 @@ body:
     id: versions
     attributes:
       label: Launcher, Silvex and WinMac versions
-      placeholder: V23, Silvex 1.2.3, WinMac 1.3-6
+      placeholder: V24, Silvex 1.2.3, WinMac 1.3-6
   - type: dropdown
     id: stage
     attributes:
       label: When did it happen?
       options:
         - Opening the app or choosing a folder
+        - Importing the engine
         - Preparing shaders (1/2)
         - Building pipelines (2/2)
         - Starting the game
