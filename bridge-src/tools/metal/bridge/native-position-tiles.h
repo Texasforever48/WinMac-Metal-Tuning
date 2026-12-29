@@ -15,7 +15,7 @@ _Static_assert(sizeof(NativePositionTile) == 32, "Metal position tile stride");
 
 typedef struct {
     uint64_t lo, hi;
-    unsigned jobs, groups;
+    unsigned jobs, groups, full, segments;
 } NativePositionPlan;
 
 static inline uint32_t native_position_limit(NativeIndexSource s, uint64_t offset)
@@ -55,6 +55,10 @@ static inline NativePositionPlan native_position_plan(const uint64_t *w, uint64_
         if (!p.jobs) p.lo = lo;
         p.hi = hi;
         ++p.jobs;
+        // 512 triangles occupy exactly twelve 32-lane segments. Only the last
+        // block of each geometry needs rounding. Use the command once here.
+        p.full += (unsigned)g[7] / NativePosWidth;
+        p.segments += ((unsigned)g[7] * 3u + 127u) >> 7;
         for (uint64_t t = 0; t < g[7]; t += NativePosWidth) {
             uint64_t left = g[7] - t;
             tiles[p.groups++] = (NativePositionTile){
@@ -161,11 +165,108 @@ static inline NativePositionGrid native_position_trim(const NativePositionTile *
     return g;
 }
 
+// Repack only the disjoint tiles admitted by native_position_plan. Each tile
+// stays intact and occupies ceil(3*count/128) whole 32-lane segments. Group
+// width is still V23's maximum. The first grid.groups descriptors are group
+// heads. All other descriptors are addressed in reverse order from the end
+// of the SAME array. Always upload the original descriptor count.
+//
+// Head layout bits 0..1 retain the vertex/index formats. Bit 16+s marks the
+// start of a follower at segment s. Bits 8..15 are its one-past-end index
+// before subtracting the number of follower starts through this segment.
+// Thus a full head needs neither a second descriptor nor a search.
+_Static_assert(NativePosCapacity <= 255 && NativePosQuadWidth == 12*32,
+               "packed position head encoding");
+static inline NativePositionGrid native_position_pack_impl(NativePositionTile *tiles,
+    unsigned groups, int selective)
+{
+    NativePositionGrid g = {groups, NativePosQuadWidth};
+    if (!tiles || groups < 2 || groups > NativePosCapacity) return g;
+    uint8_t bucket[13] = {0}, next[NativePosCapacity], order[NativePosCapacity];
+    unsigned sizes = 0, small = 13, second = 13;
+    for (unsigned i = groups; i; --i) {
+        unsigned n = tiles[i-1].count;
+        if (!n || n > NativePosWidth || tiles[i-1].layout > 3u) return g;
+        unsigned s = (3u*n + 127u) >> 7;
+        if (s < small) { second = small; small = s; }
+        else if (s < second) second = s;
+        next[i-1] = bucket[s];
+        bucket[s] = (uint8_t)i;
+        sizes |= 1u << s;
+    }
+    const unsigned peak = 31u - __builtin_clz(sizes);
+    g.width = 32u * peak;
+    if (small + second > peak) return g;
+
+    // Largest remaining tile that fits, FIFO within each size. Each pass
+    // consumes one complete tile. At most 12 buckets and 128 total tiles.
+    unsigned heads = 0, end = groups;
+    while (sizes) {
+        unsigned room = peak, starts = 0, base = end;
+        unsigned fits = sizes;
+        do {
+            unsigned s = 31u - __builtin_clz(fits);
+            unsigned id = bucket[s] - 1u;
+            bucket[s] = next[id];
+            if (!bucket[s]) sizes &= ~(1u << s);
+            if (room == peak) order[heads++] = (uint8_t)id;
+            else {
+                starts |= 1u << (peak - room);
+                order[--end] = (uint8_t)id;
+            }
+            room -= s;
+            fits = sizes & ((2u << room) - 1u);
+        } while (fits);
+        if (starts) tiles[order[heads-1]].layout |= (starts << 16) | (base << 8);
+    }
+
+    // Do not lower parallelism too far or pay for routing to save only a
+    // handful of groups. Before permutation only leader metadata changed.
+    if (selective && (heads < 40 || 5u*heads > 4u*groups)) {
+        for (unsigned i=0;i<heads;++i) tiles[order[i]].layout &= 3u;
+        return g;
+    }
+
+    // Permute in place, retiring each visited destination. No extra tile
+    // storage in the encoder or TLAB and no changes to the source intervals.
+    for (unsigned i = 0; i < groups; ++i) {
+        if (order[i] == i) continue;
+        NativePositionTile first = tiles[i];
+        unsigned dst = i;
+        while (order[dst] != i) {
+            unsigned src = order[dst];
+            tiles[dst] = tiles[src];
+            order[dst] = (uint8_t)dst;
+            dst = src;
+        }
+        tiles[dst] = first;
+        order[dst] = (uint8_t)dst;
+    }
+    g.groups = heads;
+    return g;
+}
+
+static inline NativePositionGrid native_position_pack(NativePositionTile *tiles, unsigned groups)
+{
+    return native_position_pack_impl(tiles,groups,0);
+}
+
+// Skip sorting if the sum of the rounded SIMD lengths already rules out
+// a fifth of the launch. The full and tail counts are ordinary CPU metadata.
+static inline NativePositionGrid native_position_select(NativePositionTile *tiles, NativePositionPlan p)
+{
+    if (!p.full) return native_position_trim(tiles,p.groups);
+    if (p.groups < 50 || p.groups-p.full < 2 || p.segments*5u > p.groups*12u*4u)
+        return (NativePositionGrid){p.groups,NativePosQuadWidth};
+    return native_position_pack_impl(tiles,p.groups,1);
+}
+
 #ifdef __OBJC__
 // The mode is fixed by the same dispatch_once that publishes the pipeline.
 // The submission thread consults the width only after acquiring a valid PSO.
 static unsigned native_position_width = NativePosWidth;
 static int native_position_fit_on;
+static id<MTLComputePipelineState> native_position_packed_pipeline;
 static id<MTLComputePipelineState> native_position_pipeline(id<MTLDevice> gpu)
 {
     static dispatch_once_t once;
@@ -179,7 +280,7 @@ static id<MTLComputePipelineState> native_position_pipeline(id<MTLDevice> gpu)
                 @"#include <metal_stdlib>\n"
                 @"using namespace metal;\n"
                 @"\n"
-                @"// One descriptor, no cross-lane exchange. Each thread expands four\n"
+                @"// One descriptor per SIMD, no cross-lane exchange. Each thread expands four\n"
                 @"// consecutive corners. Packed vectors require only scalar alignment.\n"
                 @"struct Tile { ulong vb, ib; uint dst, last, count, layout; };\n"
                 @"inline uint3 quad_xyz(const device uint *v, uint stride, uint i) {\n"
@@ -188,10 +289,24 @@ static id<MTLComputePipelineState> native_position_pipeline(id<MTLDevice> gpu)
                 @"inline uint quad_bad(uint3 p) {\n"
                 @"    return uint(any(abs(as_type<float3>(p)) > 100000.0f));\n"
                 @"}\n"
+                @"#ifdef NATIVE_POSITION_PACKED\n"
+                @"kernel void native_position_packed(device uchar *pool [[buffer(3)]],\n"
+                @"#else\n"
                 @"kernel void native_position_quads(device uchar *pool [[buffer(3)]],\n"
+                @"#endif\n"
                 @"    constant Tile *tiles [[buffer(4)]], device atomic_uint *diag [[buffer(5)]],\n"
                 @"    uint j [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {\n"
                 @"    Tile a = tiles[j];\n"
+                @"#ifdef NATIVE_POSITION_PACKED\n"
+                @"    if (a.layout > 3u) {\n"
+                @"        uint starts = (a.layout >> 16) & ((2u << (t >> 5)) - 1u);\n"
+                @"        if (starts) {\n"
+                @"            uint base = (a.layout >> 8) & 255u;\n"
+                @"            a = tiles[base - popcount(starts)];\n"
+                @"            t -= (31u - clz(starts)) << 5;\n"
+                @"        }\n"
+                @"    }\n"
+                @"#endif\n"
                 @"    uint k = 4u*t, end = 3u*a.count;\n"
                 @"    if (k >= end) return;\n"
                 @"    const device uint *v = (const device uint *)a.vb;\n"
@@ -234,6 +349,26 @@ static id<MTLComputePipelineState> native_position_pipeline(id<MTLDevice> gpu)
                 const char *fit = getenv("WINMAC_POSITION_FIT");
                 native_position_fit_on = !fit || !strcmp(fit, "1") ? 1 :
                                          (!strcmp(fit, "split") ? 2 : 0);
+                const int selective = (!fit || !strcmp(fit,"auto")) && gpu.hasUnifiedMemory;
+                if (selective || (fit && !strcmp(fit, "pack"))) {
+                    // Compile separately: normal runs keep the plain quad PSO,
+                    // including when the optional variant is unavailable.
+                    NSString *packed = [@"#define NATIVE_POSITION_PACKED 1\n" stringByAppendingString:q];
+                    NSError *error = nil;
+                    id<MTLLibrary> plib = [gpu newLibraryWithSource:packed options:opts error:&error];
+                    id<MTLFunction> pfn = [plib newFunctionWithName:@"native_position_packed"];
+                    id<MTLComputePipelineState> pipe = pfn ?
+                        [gpu newComputePipelineStateWithFunction:pfn error:&error] : nil;
+                    if (pipe && pipe.threadExecutionWidth == 32 &&
+                        pipe.maxTotalThreadsPerThreadgroup >= NativePosQuadWidth) {
+                        native_position_packed_pipeline = pipe;
+                        native_position_fit_on = selective ? 4 : 3;
+                    } else {
+                        native_position_fit_on = 1;
+                        fprintf(stderr, "winmac_metal: position pack fallback: %s\n",
+                                error.localizedDescription.UTF8String ?: "unsupported threadgroup");
+                    }
+                }
                 native_position_width = NativePosQuadWidth;
                 state = ps;
                 return;
