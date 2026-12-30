@@ -39,4 +39,11 @@ Hold a key while opening V24.
 
 ---
 
-Based on [WinMac](https://github.com/sahib453/WinMac). [GPL-3.0-or-later](LICENSE) · [Changes](notices/CHANGES.md) · [WinMac notice](notices/NOTICE) · [Silvex notice](notices/NOTICE-Silvex)
+## Copyright and credits
+
+WinMac Metal Tuning is an independent adaptation by Texasforever48.
+
+- **Launcher** — This project adapts the [Silvex](https://github.com/zidhuship/silvex) launcher. Silvex © 2026 Sidharth S (@zidhuship). See the [Silvex notice](notices/NOTICE-Silvex) for additional credits.
+- **Renderer** — V24 modifies parts of the [WinMac](https://github.com/sahib453/WinMac) 1.3-6 Metal bridge distributed with Silvex 1.2.3, including geometry tile grouping and draw batching. WinMac © 2026 [WinMac contributors](notices/NOTICE).
+
+[GPL-3.0-or-later](LICENSE) · [Changes](notices/CHANGES.md)

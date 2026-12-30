@@ -35,5 +35,11 @@ WinMac Metal Tuning 改进了 [WinMac](https://github.com/sahib453/WinMac) 的 M
 
 [自己编译](docs/zh-CN/BUILD.md) · [启动器](app/README.md) · [Metal 补丁](patches/) · [反馈问题](https://github.com/Texasforever48/WinMac-Metal-Tuning/issues)
 
-基于 [WinMac](https://github.com/sahib453/WinMac) 修改。[GPL-3.0-or-later](LICENSE) · [改动记录](notices/CHANGES.md) · [WinMac](notices/NOTICE) · [Silvex](notices/NOTICE-Silvex)
+## 版权与致谢
 
+WinMac Metal Tuning 是 Texasforever48 独立维护的改编项目。
+
+- **启动器** — 本项目改编了 [Silvex](https://github.com/zidhuship/silvex) 启动器。Silvex © 2026 Sidharth S (@zidhuship)。其他贡献者见 [Silvex 版权声明](notices/NOTICE-Silvex)。
+- **渲染器** — V24 修改了 Silvex 1.2.3 所附 [WinMac](https://github.com/sahib453/WinMac) 1.3-6 Metal 桥接层的部分功能，包括几何分块分组和绘制请求合批。WinMac © 2026 [WinMac 贡献者](notices/NOTICE)。
+
+[GPL-3.0-or-later](LICENSE) · [改动记录](notices/CHANGES.md)
