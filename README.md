@@ -1,6 +1,6 @@
 # WinMac V24
 
-[Download the Mac app](https://github.com/Texasforever48/WinMac-Metal-Tuning/releases/download/v24/WinMac-V24-macOS-arm64.zip) · [中文](README.zh-CN.md) · [Older builds](https://github.com/Texasforever48/WinMac-Metal-Tuning/releases)
+[Download the Mac app](https://github.com/Texasforever48/WinMac-Metal-Tuning/releases/download/v24/WinMac-V24-macOS-arm64.zip) · [中文](README.zh-CN.md) · [V1–V30 release history](docs/VERSION-HISTORY.md)
 
 This is the build I keep coming back to. The preset targets 24 FPS at native 1080p with frame generation off.
 
