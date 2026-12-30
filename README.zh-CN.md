@@ -1,6 +1,6 @@
 # WinMac V24
 
-[下载 Mac 版](https://github.com/Texasforever48/WinMac-Metal-Tuning/releases/download/v24/WinMac-V24-macOS-arm64.zip) · [English](README.md) · [旧版本](https://github.com/Texasforever48/WinMac-Metal-Tuning/releases)
+[下载 Mac 版](https://github.com/Texasforever48/WinMac-Metal-Tuning/releases/download/v24/WinMac-V24-macOS-arm64.zip) · [English](README.md) · [V1–V30 升序索引](docs/zh-CN/VERSION-HISTORY.md)
 
 试了几个新版，我还是用回了 V24。原生 1080p，目标 24 帧，没开插帧。
 
